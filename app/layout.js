@@ -1,13 +1,20 @@
+import { Geist, Geist_Mono } from 'next/font/google';
 import './globals.css';
 
+const sans = Geist({ subsets: ['latin'], variable: '--font-sans', display: 'swap' });
+const mono = Geist_Mono({ subsets: ['latin'], variable: '--font-mono', display: 'swap' });
+
 export const metadata = {
-  title: 'Paraclete Support Desk',
+  title: {
+    default: 'Support Desk · Paraclete',
+    template: '%s · Paraclete Support Desk',
+  },
   description: 'Multi-inbox support ticketing, AI copilot, and tamper-evident security audit portal.',
 };
 
 export default function RootLayout({ children }) {
   return (
-    <html lang="en">
+    <html lang="en" className={`${sans.variable} ${mono.variable}`}>
       <body>{children}</body>
     </html>
   );

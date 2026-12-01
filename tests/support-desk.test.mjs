@@ -4,8 +4,20 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { recordAuditEvent, verifyEventsIntegrity, queryAuditEvents } from '../lib/server/audit.mjs';
 import { evaluatePolicies } from '../lib/server/policies.mjs';
-import { parseGmailMessage, resolveEffectiveSender, matchInboxForMessage, sanitizeEmailHtml } from '../lib/server/dwd-gmail.mjs';
-import { ingestParsedMessage, sendReply } from '../lib/server/tickets.mjs';
+import { parseGmailMessage, resolveEffectiveSender, matchInboxForMessage, sanitizeEmailHtml, buildOutboundMime } from '../lib/server/dwd-gmail.mjs';
+import {
+  ingestParsedMessage,
+  sendReply,
+  recordTriage,
+  saveDraft,
+  addInternalNote,
+  updateTicketFields,
+  deriveTicketLastAction,
+  queryTicketsView,
+} from '../lib/server/tickets.mjs';
+import { listWorkspaceUsers, inviteOrAddUser, updateUser, removeUser } from '../lib/server/users.mjs';
+import { authenticateRequest } from '../lib/server/auth.mjs';
+import { createSign, generateKeyPairSync } from 'node:crypto';
 
 function makeFakeDb() {
   const store = new Map();
@@ -46,6 +58,9 @@ function makeFakeDb() {
       const val = { ...cur, ...structuredClone(fields), _updateTime: `t-${seq++}` };
       store.set(path, val);
       return structuredClone(val);
+    },
+    remove: async (path) => {
+      store.delete(path);
     },
     listCollection: async (prefix) => {
       const out = [];
@@ -177,5 +192,258 @@ describe('multi-inbox email parsing & security policy guardrails', () => {
     );
     const ev = await queryAuditEvents(ctx, { actionPrefix: 'policy.auto_reply_denied' });
     assert.equal(ev.events.length, 1);
+  });
+});
+
+describe('workspace user invites, work queues, last-action tracking & aging sort', () => {
+  test('invites same-domain Google Workspace users, blocks external domains, and prevents last-admin removal', async () => {
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    let tick = Date.parse('2026-12-01T17:00:00Z');
+    const sentEmails = [];
+
+    const ctx = {
+      db,
+      defaultDb,
+      config: { projectNumber: '', region: 'us-central1', iapServiceName: '', pubsubTopic: '' },
+      now: () => (tick += 1000),
+      workspace: {
+        sendEmail: async (mailbox, payload) => {
+          sentEmails.push({ mailbox, ...payload });
+          return { id: `invite-${sentEmails.length}` };
+        },
+      },
+    };
+
+    await db.write('org_settings/default', {
+      primaryDomain: 'example.com',
+      allowedDomains: ['example.com'],
+      routingMailbox: 'agent@example.com',
+      agentName: 'Ava',
+      defaultUrl: 'https://support.example.com',
+    });
+    await db.write('users/admin@example.com', { email: 'admin@example.com', name: 'Admin User', role: 'admin', status: 'active' });
+    await defaultDb.write('users/colleague@example.com', { email: 'colleague@example.com', name: 'Colleague', role: 'agent' });
+
+    const adminActor = { type: 'human', id: 'admin@example.com', email: 'admin@example.com', displayName: 'Admin User', role: 'admin' };
+
+    const initialList = await listWorkspaceUsers(ctx);
+    assert.equal(initialList.aiAgent?.email, 'agent@example.com');
+    assert.equal(initialList.suggestions.some((s) => s.email === 'colleague@example.com'), true);
+
+    // Rejects outside domain
+    await assert.rejects(
+      inviteOrAddUser(ctx, { email: 'outsider@example.org', role: 'agent' }, adminActor),
+      (err) => err.status === 400 && /example\.com/.test(err.message),
+    );
+
+    // Invites Workspace colleague cleanly & sends invitation email via DWD
+    const invited = await inviteOrAddUser(
+      ctx,
+      { email: 'colleague@example.com', name: 'Alex Support', role: 'agent', note: 'Welcome aboard!' },
+      adminActor,
+    );
+    assert.equal(invited.ok, true);
+    assert.equal(invited.user.status, 'invited');
+    assert.equal(invited.inviteSent, true);
+    assert.equal(sentEmails.length, 1);
+    assert.equal(sentEmails[0].to, 'colleague@example.com');
+    const mimeCheck = buildOutboundMime({ from: 'agent@example.com', to: 'colleague@example.com', subject: 'Hello', body: 'Test' });
+    assert.ok(mimeCheck.raw.length > 10);
+
+    // Self-removal and last-admin demotion must be blocked cleanly
+    await assert.rejects(
+      removeUser(ctx, 'admin@example.com', adminActor),
+      (err) => err.status === 409,
+    );
+    await assert.rejects(
+      updateUser(ctx, 'admin@example.com', { role: 'agent' }, adminActor),
+      (err) => err.status === 409,
+    );
+
+    // Update role -> viewer, disable -> re-enable, and verify audit ledger
+    const promoted = await updateUser(ctx, 'colleague@example.com', { role: 'viewer', resendInvite: true }, adminActor);
+    assert.equal(promoted.user.role, 'viewer');
+    assert.equal(promoted.inviteSent, true);
+    const disabled = await updateUser(ctx, 'colleague@example.com', { status: 'disabled' }, adminActor);
+    assert.equal(disabled.user.status, 'disabled');
+    const removed = await removeUser(ctx, 'colleague@example.com', adminActor);
+    assert.equal(removed.ok, true);
+
+    const allEvents = await queryAuditEvents(ctx, { detail: 'full' });
+    assert.equal(verifyEventsIntegrity(allEvents.events).verified, true);
+  });
+
+  test('auth blocks disabled users & uninvited users in invite_only mode, and activates invited users on sign-in', async () => {
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    await db.write('org_settings/default', { primaryDomain: 'example.com', allowedDomains: ['example.com'], accessMode: 'invite_only' });
+    await db.write('users/disabled@example.com', { email: 'disabled@example.com', name: 'Disabled', role: 'agent', status: 'disabled' });
+    await db.write('users/invited@example.com', { email: 'invited@example.com', name: 'Invited', role: 'agent', status: 'invited' });
+
+    const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'k-test' };
+    const signIap = (email) => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const header = Buffer.from(JSON.stringify({ alg: 'ES256', kid: 'k-test' })).toString('base64url');
+      const claims = Buffer.from(JSON.stringify({ iss: 'https://cloud.google.com/iap', aud: '/projects/1/locations/us/services/s', exp: nowSec + 300, email, sub: email })).toString('base64url');
+      const signer = createSign('sha256');
+      signer.update(`${header}.${claims}`);
+      const sig = signer.sign({ key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+      return `${header}.${claims}.${sig}`;
+    };
+    const fakeFetch = async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
+    const ctx = { db, defaultDb, config: { projectNumber: '1', region: 'us', iapServiceName: 's' }, fetch: fakeFetch };
+
+    const makeReq = (email) => new Request('https://support.example.com/api/v1/bootstrap', {
+      headers: { 'x-goog-iap-jwt-assertion': signIap(email) },
+    });
+
+    await assert.rejects(authenticateRequest(makeReq('disabled@example.com'), ctx), (e) => e.status === 403 && /disabled/i.test(e.message));
+    await assert.rejects(authenticateRequest(makeReq('uninvited@example.com'), ctx), (e) => e.status === 403 && /invited/i.test(e.message));
+
+    const actor = await authenticateRequest(makeReq('invited@example.com'), ctx);
+    assert.equal(actor.email, 'invited@example.com');
+    const saved = await db.read('users/invited@example.com');
+    assert.equal(saved.status, 'active');
+  });
+
+  test('tracks external vs internal lastAction, assigns queues cleanly, and sorts longest-waiting first', async () => {
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    const baseMs = Date.parse('2026-12-01T12:00:00Z');
+    let clock = baseMs;
+
+    const ctx = {
+      db,
+      defaultDb,
+      config: { pubsubTopic: '' },
+      now: () => clock,
+      workspace: { getMessage: async () => ({}), sendReply: async () => ({ id: 'sent-q1' }) },
+    };
+
+    await db.write('org_settings/default', {
+      primaryDomain: 'example.com',
+      allowedDomains: ['example.com'],
+      routingMailbox: 'agent@example.com',
+      agentName: 'Ava',
+      wakeAgentOnNewTicket: true,
+    });
+    await db.write('users/alex@example.com', { email: 'alex@example.com', name: 'Alex Agent', role: 'agent', status: 'active' });
+    await db.write('inboxes/inb_support', {
+      id: 'inb_support',
+      address: 'support@example.com',
+      watchedMailbox: 'agent@example.com',
+      sendAsFrom: 'support@example.com',
+      isDefault: true,
+      enabled: true,
+      autoTriageEnabled: false,
+    });
+
+    const staffActor = { type: 'human', id: 'alex@example.com', email: 'alex@example.com', displayName: 'Alex Agent', role: 'agent' };
+    const aiActor = { type: 'agent', id: 'ava', email: 'agent@example.com', displayName: 'Ava', role: 'agent' };
+
+    // Ticket 1: Older unassigned ticket whose last action is EXTERNAL (waiting 6h at query time)
+    clock = baseMs;
+    const olderExtIng = await ingestParsedMessage(ctx, {
+      id: 'msg-older',
+      threadId: 'th-older',
+      labelIds: ['INBOX'],
+      from: 'Older Customer <old@example.org>',
+      to: 'support@example.com',
+      subject: 'Waiting longest (external)',
+      textBody: 'Hello, any update?',
+      internalDate: baseMs,
+    });
+
+    // Ticket 2: Newer ticket assigned to Alex whose last action is INTERNAL
+    clock = baseMs + 3_600_000;
+    const newerIng = await ingestParsedMessage(ctx, {
+      id: 'msg-newer',
+      threadId: 'th-newer',
+      labelIds: ['INBOX'],
+      from: 'New Customer <new@example.org>',
+      to: 'support@example.com',
+      subject: 'Newer ticket (internal last)',
+      textBody: 'Quick question',
+      internalDate: clock,
+    });
+
+    // Ticket 3: Ticket assigned to AI agent (wakes intake)
+    clock = baseMs + 3_900_000;
+    const aiIng = await ingestParsedMessage(ctx, {
+      id: 'msg-ai',
+      threadId: 'th-ai',
+      labelIds: ['INBOX'],
+      from: 'AI Customer <aicust@example.org>',
+      to: 'support@example.com',
+      subject: 'Delegated to AI',
+      textBody: 'Needs FAQ summary',
+      internalDate: clock,
+    });
+
+    clock = baseMs + 4_200_000;
+    await recordTriage(ctx, newerIng.ticketId, { priority: 'high', category: 'billing', summary: 'Billing q' }, aiActor);
+    clock = baseMs + 4_500_000;
+    await saveDraft(ctx, newerIng.ticketId, { body: 'Proposed draft response.' }, aiActor);
+    clock = baseMs + 4_800_000;
+    await addInternalNote(ctx, newerIng.ticketId, { body: 'Checking with finance.' }, staffActor);
+
+    clock = baseMs + 5_000_000;
+    const assignHuman = await updateTicketFields(ctx, newerIng.ticketId, { assigneeEmail: 'me' }, staffActor);
+    assert.equal(assignHuman.assignee.email, 'alex@example.com');
+    const assignAi = await updateTicketFields(ctx, aiIng.ticketId, { assigneeEmail: 'agent@example.com' }, staffActor);
+    assert.equal(assignAi.assignee.type, 'agent');
+    const intakeDocs = await defaultDb.listCollection('intake');
+    assert.equal(intakeDocs.some((d) => d.source_meta?.ticket_id === aiIng.ticketId), true);
+
+    // Historical out-of-order inbound backfill BEFORE last internal action must NOT clobber newer lastAction
+    clock = baseMs + 5_100_000;
+    await ingestParsedMessage(ctx, {
+      id: 'msg-backfill-old',
+      threadId: 'th-newer',
+      labelIds: ['INBOX'],
+      from: 'New Customer <new@example.org>',
+      to: 'support@example.com',
+      subject: 'Newer ticket',
+      textBody: 'Earlier message synced later',
+      internalDate: baseMs + 1000,
+    });
+    const newerDoc = await db.read(`tickets/${newerIng.ticketId}`);
+    assert.equal(newerDoc.lastAction.scope, 'internal');
+    assert.equal(newerDoc.lastAction.type, 'assigned');
+
+    // Legacy ticket without stored lastAction must synthesize deterministically
+    const legacy = deriveTicketLastAction({
+      createdAt: '2026-12-01T10:00:00Z',
+      lastMessageAt: '2026-12-01T10:00:00Z',
+      requester: { email: 'legacy@example.org' },
+      status: 'new',
+    });
+    assert.equal(legacy.scope, 'external');
+
+    // Query queue at baseMs + 6h -> aging_desc & external_aging_desc put olderExtIng first!
+    const allTickets = await db.listCollection('tickets');
+    const view = queryTicketsView(allTickets, {
+      actorEmail: 'alex@example.com',
+      sort: 'external_aging_desc',
+      nowMs: baseMs + 21_600_000,
+    });
+    assert.equal(view.workQueues.mine, 1);
+    assert.equal(view.workQueues.assigned, 2);
+    assert.equal(view.workQueues.unassigned, 1);
+    assert.equal(view.workQueues.all, 3);
+    assert.equal(view.tickets[0].id, olderExtIng.ticketId);
+    assert.equal(view.tickets[0].lastAction.scope, 'external');
+
+    const mineView = queryTicketsView(allTickets, {
+      actorEmail: 'alex@example.com',
+      workQueue: 'mine',
+      actionScope: 'internal',
+      nowMs: baseMs + 21_600_000,
+    });
+    assert.equal(mineView.tickets.length, 1);
+    assert.equal(mineView.tickets[0].id, newerIng.ticketId);
+    assert.ok(mineView.tickets[0].ageMs > 0);
   });
 });

@@ -1,11 +1,11 @@
 import { apiHandler } from '@/lib/server/route.mjs';
 import { requireRole } from '@/lib/server/auth.mjs';
-import { findTicket, updateTicketFields } from '@/lib/server/tickets.mjs';
+import { enrichTicketForView, findTicket, updateTicketFields } from '@/lib/server/tickets.mjs';
 
 export const dynamic = 'force-dynamic';
 
 export const GET = apiHandler(async ({ params, ctx }) => {
-  const ticket = await findTicket(ctx.db, params.id);
+  const ticket = enrichTicketForView(await findTicket(ctx.db, params.id), ctx.now());
   const messages = (await ctx.db.listCollection(`tickets/${ticket.id}/messages`))
     .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   return { ticket, messages };

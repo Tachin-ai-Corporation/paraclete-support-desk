@@ -23,6 +23,13 @@ export const PATCH = apiHandler(async ({ req, ctx, actor }) => {
     patch.allowedDomains = body.allowedDomains.map((d) => String(d || '').trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
   }
   if (typeof body?.wakeAgentOnNewTicket === 'boolean') patch.wakeAgentOnNewTicket = body.wakeAgentOnNewTicket;
+  if (body?.accessMode !== undefined) {
+    const mode = String(body.accessMode || '').trim();
+    if (!['domain', 'invite_only'].includes(mode)) {
+      throw Object.assign(new Error("accessMode must be 'domain' or 'invite_only'"), { status: 400 });
+    }
+    patch.accessMode = mode;
+  }
   if ('customDomain' in body) {
     const clean = body.customDomain ? String(body.customDomain).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '') : null;
     patch.customDomain = clean || null;
