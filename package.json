@@ -1,0 +1,22 @@
+{
+  "name": "paraclete-support-desk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Generic optional multi-inbox support ticketing, AI copilot, and tamper-evident security audit add-on for Paraclete.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "test": "node --test tests/**/*.test.mjs"
+  },
+  "dependencies": {
+    "next": "16.4.6",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  }
+}
