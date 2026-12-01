@@ -201,7 +201,7 @@ if [[ -n "$CUSTOM_DOMAIN" ]]; then
 fi
 NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ADDON_JSON="$(node -e "console.log(JSON.stringify({fields:{support_desk:{mapValue:{fields:{installed:{booleanValue:true},status:{stringValue:'ready'},version:{stringValue:process.argv[1]},service:{stringValue:process.argv[2]},default_url:{stringValue:process.argv[3]},worker_url:{stringValue:process.argv[4]},...(process.argv[5]?{custom_domain:{stringValue:process.argv[5]}}:{}),url:{stringValue:process.argv[6]},updated_at:{stringValue:process.argv[7]}}}}}}))" \
-  "v0.2.0" "$UI_SVC" "$UI_URL" "$WORKER_URL" "$CUSTOM_DOMAIN" "$ACTIVE_URL" "$NOW_ISO")"
+  "v0.2.1" "$UI_SVC" "$UI_URL" "$WORKER_URL" "$CUSTOM_DOMAIN" "$ACTIVE_URL" "$NOW_ISO")"
 curl -sSf -X PATCH \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" \

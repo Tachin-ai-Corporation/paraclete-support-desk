@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { NavShell } from '@/components/NavShell.jsx';
+import { friendlyAuditAction } from '@/lib/ui-labels.js';
 
 export default function AuditPage() {
   const [boot, setBoot] = useState(null);
@@ -63,43 +64,42 @@ export default function AuditPage() {
       <div className="stack">
         <div className="page-head">
           <div>
-            <h1>Security Policies &amp; Audit Ledger</h1>
-            <p>Tamper-evident SHA-256 hash-chained events and pluggable compliance policy packs.</p>
+            <h1>Security &amp; Audit</h1>
+            <p>Compliance policy guardrails and tamper-evident activity ledger.</p>
           </div>
           <div className="row">
-            <button type="button" className="btn btn-secondary" onClick={runVerify}>Verify Hash Chain</button>
-            <button type="button" className="btn btn-primary" onClick={exportBundle}>Export Signed Evidence Bundle</button>
+            <button type="button" className="btn btn-secondary" onClick={runVerify}>Verify integrity</button>
+            <button type="button" className="btn btn-primary" onClick={exportBundle}>Export evidence bundle</button>
           </div>
         </div>
 
         {verify && (
           <div className={`alert ${verify.verified ? 'alert-success' : 'alert-danger'}`}>
             <div>
-              <strong>Integrity Check: {verify.verified ? 'VERIFIED' : 'TAMPER DETECTED'}</strong> — {verify.eventsChecked} event(s) across {verify.daysChecked} day(s).
+              <strong>Integrity Check: {verify.verified ? 'Verified' : 'Tamper detected'}</strong> — {verify.eventsChecked} event(s) checked across {verify.daysChecked} day(s).
             </div>
           </div>
         )}
         {exportInfo?.downloadUrl && (
           <div className="alert alert-info">
             <div>
-              Exported {exportInfo.eventCount} event(s) cleanly:{' '}
-              <a href={exportInfo.downloadUrl} target="_blank" rel="noopener noreferrer">Download Signed Bundle ↗</a>
+              Exported {exportInfo.eventCount} event(s):{' '}
+              <a href={exportInfo.downloadUrl} target="_blank" rel="noopener noreferrer">Download signed bundle ↗</a>
             </div>
           </div>
         )}
 
         <div className="card-flush">
           <div className="card-head">
-            <h3>Active Policy Packs</h3>
-            <span className="hint">{(boot?.policies || []).length} configured policies</span>
+            <h3>Compliance policies</h3>
+            <span className="hint">{(boot?.policies || []).length} packs</span>
           </div>
           <table className="table">
             <thead>
               <tr>
                 <th>Policy</th>
                 <th>Framework</th>
-                <th>Auto-Reply Gate</th>
-                <th>SLA</th>
+                <th>Review gate</th>
                 <th>State</th>
               </tr>
             </thead>
@@ -111,8 +111,7 @@ export default function AuditPage() {
                     <div className="muted" style={{ fontSize: '0.8rem' }}>{p.description}</div>
                   </td>
                   <td><span className="badge">{p.framework}</span></td>
-                  <td>{p.guardrails?.blockAutoReply ? 'Blocked (HITL Required)' : 'Confidence Gated'}</td>
-                  <td>{p.guardrails?.slaMinutes || '—'} min</td>
+                  <td>{p.guardrails?.blockAutoReply ? 'Human review required' : 'Confidence gated'}</td>
                   <td>
                     <button
                       type="button"
@@ -131,20 +130,18 @@ export default function AuditPage() {
 
         <div className="card-flush">
           <div className="card-head">
-            <div>
-              <h3>Audit Stream ({stats?.totalEvents ?? events.length} events in 30d)</h3>
-            </div>
+            <h3>Activity log ({stats?.totalEvents ?? events.length} in 30d)</h3>
             <div className="row">
               <input
                 className="input"
-                style={{ width: 190, minHeight: 32, padding: '4px 10px', fontSize: '0.84rem' }}
-                placeholder="Action prefix (mail., user.)"
+                style={{ width: 180, minHeight: 32, padding: '4px 10px', fontSize: '0.84rem' }}
+                placeholder="Filter action (mail., user.)"
                 value={filterAction}
                 onChange={(e) => setFilterAction(e.target.value)}
               />
               <input
                 className="input"
-                style={{ width: 180, minHeight: 32, padding: '4px 10px', fontSize: '0.84rem' }}
+                style={{ width: 160, minHeight: 32, padding: '4px 10px', fontSize: '0.84rem' }}
                 placeholder="Compliance tag"
                 value={filterTag}
                 onChange={(e) => setFilterTag(e.target.value)}
@@ -154,11 +151,10 @@ export default function AuditPage() {
           <table className="table">
             <thead>
               <tr>
-                <th>Timestamp</th>
-                <th>Action</th>
-                <th>Actor</th>
-                <th>Summary</th>
-                <th>Tags</th>
+                <th>When</th>
+                <th>Event</th>
+                <th>Who</th>
+                <th>Details</th>
               </tr>
             </thead>
             <tbody>
@@ -167,14 +163,9 @@ export default function AuditPage() {
                   <td className="muted" style={{ fontSize: '0.8rem', whiteSpace: 'nowrap' }}>
                     {new Date(e.timestamp).toLocaleString()}
                   </td>
-                  <td><code>{e.action}</code></td>
-                  <td style={{ fontSize: '0.82rem' }}>{e.actor}</td>
+                  <td><strong>{friendlyAuditAction(e.action)}</strong></td>
+                  <td className="muted" style={{ fontSize: '0.82rem' }}>{e.actor}</td>
                   <td>{e.summaryLine}</td>
-                  <td>
-                    <div className="row" style={{ gap: 4 }}>
-                      {(e.complianceTags || []).map((t) => <span key={t} className="badge">{t}</span>)}
-                    </div>
-                  </td>
                 </tr>
               ))}
             </tbody>

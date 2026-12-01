@@ -8,8 +8,8 @@ export function NavShell({ actor, org, children }) {
   const links = [
     { href: '/', label: 'Queue', match: (p) => p === '/' || p.startsWith('/tickets') },
     { href: '/team', label: 'Team', match: (p) => p.startsWith('/team') },
-    { href: '/audit', label: 'Security & Audit', match: (p) => p.startsWith('/audit') },
-    { href: '/settings', label: 'Inboxes & Settings', match: (p) => p.startsWith('/settings') },
+    { href: '/audit', label: 'Audit', match: (p) => p.startsWith('/audit') },
+    { href: '/settings', label: 'Settings', match: (p) => p.startsWith('/settings') },
   ];
 
   const displayName = actor?.displayName?.trim() || actor?.email || 'Support Team';
@@ -41,7 +41,7 @@ export function NavShell({ actor, org, children }) {
                 rel="noopener noreferrer"
                 className="btn btn-ghost btn-sm"
               >
-                {org.agentName || 'Agent'} Dashboard ↗
+                {org.agentName || 'Agent'} ↗
               </a>
             )}
             <details className="account">
@@ -57,14 +57,14 @@ export function NavShell({ actor, org, children }) {
                     <span className="pill pill-busy">{actor?.role || 'agent'}</span>
                   </div>
                 </div>
-                <Link href="/?workQueue=mine">
-                  <span>My Work Queue</span>
+                <Link href="/?view=mine">
+                  <span>My Queue</span>
                 </Link>
                 <Link href="/team">
-                  <span>Team &amp; Workspace Access</span>
+                  <span>Team</span>
                 </Link>
                 <Link href="/settings">
-                  <span>Inboxes &amp; Domain</span>
+                  <span>Settings</span>
                 </Link>
               </div>
             </details>
@@ -84,7 +84,7 @@ export function NavShell({ actor, org, children }) {
           </span>
           <Link href="/">Queue</Link>
           <Link href="/team">Team</Link>
-          <Link href="/audit">Security &amp; Audit</Link>
+          <Link href="/audit">Audit</Link>
           <Link href="/settings">Settings</Link>
         </div>
       </footer>

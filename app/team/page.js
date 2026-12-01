@@ -3,8 +3,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { NavShell } from '@/components/NavShell.jsx';
-
-const hue = (str) => [...String(str || 'u')].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 17);
+import { formatAgo, hueFor } from '@/lib/ui-labels.js';
 
 const STATUS_PILL = {
   active: ['pill-running', 'Active'],
@@ -16,10 +15,7 @@ export default function TeamPage() {
   const [boot, setBoot] = useState(null);
   const [data, setData] = useState(null);
   const [email, setEmail] = useState('');
-  const [name, setName] = useState('');
   const [role, setRole] = useState('agent');
-  const [note, setNote] = useState('');
-  const [sendInvite, setSendInvite] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
 
@@ -48,21 +44,15 @@ export default function TeamPage() {
       const res = await fetch('/api/v1/users', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email: email.trim(), name: name.trim(), role, note: note.trim(), sendInvite }),
+        body: JSON.stringify({ email: email.trim(), role, sendInvite: true }),
       });
       const out = await res.json();
-      if (!res.ok) throw new Error(out.error || 'Could not invite user');
-      const notes = [];
-      if (out.inviteSent) notes.push('email invitation sent');
-      if (out.inviteWarning) notes.push(out.inviteWarning);
-      if (out.iapWarning) notes.push(`IAP note: ${out.iapWarning}`);
+      if (!res.ok) throw new Error(out.error || 'Could not invite colleague');
       setNotice({
-        type: out.inviteWarning || out.iapWarning ? 'warning' : 'success',
-        text: `Added ${out.user.email} as ${out.user.role}${notes.length ? ` (${notes.join('; ')})` : ''}.`,
+        type: out.inviteWarning ? 'warning' : 'success',
+        text: `Invited ${out.user.email} as ${out.user.role}${out.inviteSent ? ' — email invitation sent' : ''}.`,
       });
       setEmail('');
-      setName('');
-      setNote('');
       await load();
     } catch (err) {
       setNotice({ type: 'danger', text: err.message });
@@ -82,10 +72,7 @@ export default function TeamPage() {
       });
       const out = await res.json();
       if (!res.ok) throw new Error(out.error || 'Could not add colleague');
-      setNotice({
-        type: out.inviteWarning ? 'warning' : 'success',
-        text: `Added ${s.email} (${out.inviteSent ? 'email invite sent' : 'added to roster'}).`,
-      });
+      setNotice({ type: 'success', text: `Invited ${s.email} (${out.inviteSent ? 'email sent' : 'added'}).` });
       await load();
     } catch (err) {
       setNotice({ type: 'danger', text: err.message });
@@ -105,7 +92,7 @@ export default function TeamPage() {
       });
       const out = await res.json();
       if (!res.ok) throw new Error(out.error || 'Update failed');
-      setNotice({ type: out.inviteWarning || out.iapWarning ? 'warning' : 'success', text: successMsg || `Updated ${targetEmail}.` });
+      setNotice({ type: 'success', text: successMsg || `Updated ${targetEmail}.` });
       await load();
     } catch (err) {
       setNotice({ type: 'danger', text: err.message });
@@ -144,9 +131,7 @@ export default function TeamPage() {
       if (!res.ok) throw new Error(out.error || 'Could not update access policy');
       setNotice({
         type: 'success',
-        text: mode === 'invite_only'
-          ? 'Sign-in restricted to invited Google Workspace users only.'
-          : `Sign-in opened to verified @${primaryDomain} Workspace accounts.`,
+        text: mode === 'invite_only' ? 'Sign-in restricted to invited Workspace users.' : `Sign-in open to @${primaryDomain} accounts.`,
       });
       await load();
     } catch (err) {
@@ -167,17 +152,30 @@ export default function TeamPage() {
       <div className="stack">
         <div className="page-head">
           <div>
-            <h1>Team &amp; Workspace Access</h1>
-            <p>
-              Invite Google Workspace colleagues in <code>@{primaryDomain}</code>, manage Cloud Run IAP access, and balance ticket work queues.
-            </p>
+            <h1>Team</h1>
+            <p>Invite colleagues in <code>@{primaryDomain}</code> and balance open queue assignments.</p>
           </div>
-          <div className="summary-chips">
-            <span className="chip">Workspace: <strong>@{primaryDomain}</strong></span>
-            <span className="chip">
-              Sign-in: <strong>{accessMode === 'invite_only' ? 'Invite-only' : `Open to @${primaryDomain}`}</strong>
-            </span>
-          </div>
+          {isAdmin && (
+            <form onSubmit={submitInvite} className="row">
+              <input
+                className="input"
+                style={{ width: 240 }}
+                type="email"
+                required
+                placeholder={`teammate@${primaryDomain}`}
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+              <select className="select" style={{ width: 'auto' }} value={role} onChange={(e) => setRole(e.target.value)}>
+                <option value="agent">Agent</option>
+                <option value="admin">Admin</option>
+                <option value="viewer">Viewer</option>
+              </select>
+              <button type="submit" className="btn btn-primary" disabled={busy || !email.trim()}>
+                {busy ? 'Inviting…' : 'Invite'}
+              </button>
+            </form>
+          )}
         </div>
 
         {notice && (
@@ -186,152 +184,81 @@ export default function TeamPage() {
           </div>
         )}
 
-        {isAdmin && (
-          <div className="card stack">
-            <div className="between">
-              <div>
-                <h3>Invite from Google Workspace</h3>
-                <p className="hint">Grants portal sign-in access and sends a Workspace invitation email with a direct link.</p>
-              </div>
-              <span className="badge">Allowed domain: @{primaryDomain}</span>
-            </div>
-
-            <form onSubmit={submitInvite} className="stack-sm">
-              <div className="field-row">
-                <label className="field">
-                  <span>Workspace Email</span>
-                  <input
-                    className="input"
-                    type="email"
-                    required
-                    placeholder={`teammate@${primaryDomain}`}
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span>Display Name (optional)</span>
-                  <input
-                    className="input"
-                    type="text"
-                    placeholder="Alex Support"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span>Role</span>
-                  <select className="select" value={role} onChange={(e) => setRole(e.target.value)}>
-                    <option value="agent">Support Agent (triage, draft, reply)</option>
-                    <option value="admin">Admin (manage users, policies, inboxes)</option>
-                    <option value="viewer">Viewer (read-only audit &amp; queue)</option>
-                  </select>
-                </label>
-              </div>
-
-              <div className="between">
-                <div className="row" style={{ flex: 1 }}>
-                  <input
-                    className="input"
-                    style={{ maxWidth: 420 }}
-                    type="text"
-                    placeholder="Optional welcome note included in the invitation email"
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                  />
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={sendInvite}
-                      onChange={(e) => setSendInvite(e.target.checked)}
-                    />
-                    <span>Send invitation email</span>
-                  </label>
-                </div>
-                <button type="submit" className="btn btn-primary" disabled={busy || !email.trim()}>
-                  {busy ? 'Working…' : 'Invite to Support Desk'}
-                </button>
-              </div>
-            </form>
-
-            {suggestions.length > 0 && (
-              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14 }} className="stack-sm">
-                <span className="field-label">Suggested from your Google Workspace</span>
-                <div className="row">
-                  {suggestions.map((s) => (
-                    <button
-                      key={s.email}
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={busy}
-                      onClick={() => inviteSuggestion(s)}
-                      title={`Found via ${s.source}`}
-                    >
-                      + {s.name} ({s.email})
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
+        {isAdmin && suggestions.length > 0 && (
+          <div className="row">
+            <span className="hint">Suggested from Google Workspace:</span>
+            {suggestions.map((s) => (
+              <button
+                key={s.email}
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={busy}
+                onClick={() => inviteSuggestion(s)}
+              >
+                + {s.name} ({s.email})
+              </button>
+            ))}
           </div>
         )}
 
-        <div className="table-wrap">
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Member</th>
-                <th>Role</th>
-                <th>Status</th>
-                <th>Work Queue</th>
-                <th>IAP / Last Seen</th>
-                {isAdmin && <th style={{ textAlign: 'right' }}>Actions</th>}
-              </tr>
-            </thead>
-            <tbody>
-              {aiAgent && (
-                <tr>
-                  <td>
-                    <div className="row" style={{ flexWrap: 'nowrap' }}>
-                      <span className="orb" style={{ width: 34, height: 34 }} aria-hidden="true" />
-                      <div>
-                        <strong>{aiAgent.name}</strong>{' '}
-                        <span className="pill pill-busy">AI Copilot</span>
-                        <div className="muted mono" style={{ fontSize: '0.78rem' }}>{aiAgent.email}</div>
+        <div className="list-card">
+          <ul className="ticket-list">
+            {aiAgent && (
+              <li className="ticket-row">
+                <div className="ticket-main" style={{ alignItems: 'center' }}>
+                  <span className="orb" style={{ width: 34, height: 34 }} aria-hidden="true" />
+                  <div>
+                    <div className="row" style={{ gap: 8 }}>
+                      <strong>{aiAgent.name}</strong>
+                      <span className="pill pill-busy">AI Copilot</span>
+                    </div>
+                    <div className="muted mono" style={{ fontSize: '0.8rem' }}>{aiAgent.email}</div>
+                  </div>
+                </div>
+                <div className="ticket-aging">
+                  <Link href={`/?view=open&assignee=${encodeURIComponent(aiAgent.email)}`} className="btn btn-ghost btn-sm">
+                    {aiAgent.openAssignedCount} assigned
+                  </Link>
+                </div>
+                <div className="ticket-actions">
+                  <span className="pill pill-running">Active</span>
+                </div>
+              </li>
+            )}
+
+            {users.map((u) => {
+              const [pillCls, statusLabel] = STATUS_PILL[u.status] || ['pill-subtle', u.status];
+              const isSelf = u.email === boot?.actor?.email;
+              const seenMs = u.lastSeenAt ? Math.max(0, Date.now() - Date.parse(u.lastSeenAt)) : null;
+
+              return (
+                <li key={u.email} className="ticket-row">
+                  <div className="ticket-main" style={{ alignItems: 'center' }}>
+                    <span className="user-mark" style={{ '--hue': hueFor(u.email) }} aria-hidden="true">
+                      {(u.name || u.email).charAt(0).toUpperCase()}
+                    </span>
+                    <div>
+                      <div className="row" style={{ gap: 8 }}>
+                        <strong>{u.name}</strong>
+                        <span className={`pill ${pillCls}`}>{statusLabel}</span>
+                        {isSelf && <span className="badge">You</span>}
+                      </div>
+                      <div className="muted mono" style={{ fontSize: '0.8rem' }}>
+                        {u.email}
+                        {seenMs !== null ? ` · active ${formatAgo(seenMs)} ago` : ''}
                       </div>
                     </div>
-                  </td>
-                  <td><span className="badge">Automated Agent</span></td>
-                  <td><span className="pill pill-running">Active</span></td>
-                  <td>
-                    <Link href={`/?workQueue=assigned&assignee=${encodeURIComponent(aiAgent.email)}`} className="btn btn-ghost btn-sm">
-                      {aiAgent.openAssignedCount} open
-                    </Link>
-                  </td>
-                  <td className="muted" style={{ fontSize: '0.82rem' }}>OIDC Service Principal</td>
-                  {isAdmin && <td className="muted" style={{ textAlign: 'right', fontSize: '0.8rem' }}>Always available</td>}
-                </tr>
-              )}
+                  </div>
 
-              {users.map((u) => {
-                const [pillCls, statusLabel] = STATUS_PILL[u.status] || ['pill-subtle', u.status];
-                const isSelf = u.email === boot?.actor?.email;
-                return (
-                  <tr key={u.email}>
-                    <td>
-                      <div className="row" style={{ flexWrap: 'nowrap' }}>
-                        <span className="user-mark" style={{ '--hue': hue(u.email) }} aria-hidden="true">
-                          {(u.name || u.email).charAt(0).toUpperCase()}
-                        </span>
-                        <div>
-                          <strong>{u.name}</strong>
-                          {isSelf && <span className="badge" style={{ marginLeft: 6 }}>You</span>}
-                          <div className="muted mono" style={{ fontSize: '0.78rem' }}>{u.email}</div>
-                        </div>
-                      </div>
-                    </td>
-                    <td>
-                      {isAdmin && !isSelf ? (
+                  <div className="ticket-aging">
+                    <Link href={`/?view=open&assignee=${encodeURIComponent(u.email)}`} className="btn btn-ghost btn-sm">
+                      {u.openAssignedCount} assigned
+                    </Link>
+                  </div>
+
+                  <div className="ticket-actions">
+                    {isAdmin && !isSelf ? (
+                      <>
                         <select
                           className="select select-compact"
                           style={{ width: 'auto' }}
@@ -343,123 +270,87 @@ export default function TeamPage() {
                           <option value="agent">agent</option>
                           <option value="viewer">viewer</option>
                         </select>
-                      ) : (
-                        <span className="badge">{u.role}</span>
-                      )}
-                    </td>
-                    <td>
-                      <span className={`pill ${pillCls}`}>{statusLabel}</span>
-                    </td>
-                    <td>
-                      <Link href={`/?workQueue=assigned&assignee=${encodeURIComponent(u.email)}`} className="btn btn-ghost btn-sm">
-                        {u.openAssignedCount} open
-                      </Link>
-                    </td>
-                    <td style={{ fontSize: '0.82rem' }} className="muted">
-                      <div>
-                        IAP: {u.iapGranted === true ? 'Granted' : (u.iapGranted === false ? 'Not granted' : '—')}
-                      </div>
-                      <div>{u.lastSeenAt ? `Seen ${new Date(u.lastSeenAt).toLocaleString()}` : (u.inviteSentAt ? `Invited ${new Date(u.inviteSentAt).toLocaleDateString()}` : 'Not signed in yet')}</div>
-                    </td>
-                    {isAdmin && (
-                      <td style={{ textAlign: 'right' }}>
-                        <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}>
-                          {u.status === 'invited' && (
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-xs"
-                              disabled={busy}
-                              onClick={() => patchUser(u.email, { resendInvite: true }, `Resent invitation email to ${u.email}.`)}
-                            >
-                              Resend Invite
-                            </button>
-                          )}
-                          {!isSelf && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-xs"
-                                disabled={busy}
-                                onClick={() =>
-                                  patchUser(
-                                    u.email,
-                                    { status: u.status === 'disabled' ? 'active' : 'disabled' },
-                                    u.status === 'disabled' ? `Re-enabled ${u.email}.` : `Disabled ${u.email}.`,
-                                  )
-                                }
-                              >
-                                {u.status === 'disabled' ? 'Enable' : 'Disable'}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-soft-danger btn-xs"
-                                disabled={busy}
-                                onClick={() => deleteUser(u.email)}
-                              >
-                                Remove
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </td>
+                        {u.status === 'invited' && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            disabled={busy}
+                            onClick={() => patchUser(u.email, { resendInvite: true }, `Resent invite to ${u.email}.`)}
+                          >
+                            Resend
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          disabled={busy}
+                          onClick={() =>
+                            patchUser(
+                              u.email,
+                              { status: u.status === 'disabled' ? 'active' : 'disabled' },
+                              u.status === 'disabled' ? `Re-enabled ${u.email}.` : `Disabled ${u.email}.`,
+                            )
+                          }
+                        >
+                          {u.status === 'disabled' ? 'Enable' : 'Disable'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-soft-danger btn-xs"
+                          disabled={busy}
+                          onClick={() => deleteUser(u.email)}
+                        >
+                          Remove
+                        </button>
+                      </>
+                    ) : (
+                      <span className="badge">{u.role}</span>
                     )}
-                  </tr>
-                );
-              })}
-
-              {!users.length && (
-                <tr>
-                  <td colSpan={isAdmin ? 6 : 5} className="muted" style={{ textAlign: 'center', padding: 28 }}>
-                    No human team members loaded yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         </div>
 
-        <div className="card stack-sm">
-          <div className="between">
-            <div>
-              <h3>Workspace Sign-In Policy &amp; Cloud Run IAP</h3>
+        <details className="disclosure">
+          <summary>
+            <span>Sign-in policy &amp; Cloud Run IAP</span>
+            <span className="hint">{accessMode === 'invite_only' ? 'Invite-only' : `Open to @${primaryDomain}`}</span>
+          </summary>
+          <div className="disclosure-body stack-sm">
+            <div className="between">
               <p className="hint">
-                Choose whether anyone in <code>@{primaryDomain}</code> auto-joins on sign-in or only invited users are admitted.
+                Choose whether anyone in <code>@{primaryDomain}</code> auto-joins on first Google sign-in or only invited colleagues can enter.
               </p>
+              {isAdmin && (
+                <div className="picker-tabs">
+                  <button
+                    type="button"
+                    className={`picker-tab ${accessMode === 'domain' ? 'is-active' : ''}`}
+                    disabled={busy}
+                    onClick={() => updateAccessMode('domain')}
+                  >
+                    Open to @{primaryDomain}
+                  </button>
+                  <button
+                    type="button"
+                    className={`picker-tab ${accessMode === 'invite_only' ? 'is-active' : ''}`}
+                    disabled={busy}
+                    onClick={() => updateAccessMode('invite_only')}
+                  >
+                    Invite-only
+                  </button>
+                </div>
+              )}
             </div>
-            {isAdmin && (
-              <div className="picker-tabs">
-                <button
-                  type="button"
-                  className={`picker-tab ${accessMode === 'domain' ? 'is-active' : ''}`}
-                  disabled={busy}
-                  onClick={() => updateAccessMode('domain')}
-                >
-                  Open to @{primaryDomain}
-                </button>
-                <button
-                  type="button"
-                  className={`picker-tab ${accessMode === 'invite_only' ? 'is-active' : ''}`}
-                  disabled={busy}
-                  onClick={() => updateAccessMode('invite_only')}
-                >
-                  Invite-only
-                </button>
-              </div>
-            )}
+            <div className="summary-chips">
+              <span className="chip">IAP: <strong>{iap.checked ? 'Synced' : (iap.skipped ? 'Offline' : 'Warning')}</strong></span>
+              {Boolean(iap.domains?.length) && <span className="chip">Domains: <code>{iap.domains.join(', ')}</code></span>}
+              {Boolean(iap.users?.length) && <span className="chip">Explicit IAP users: <strong>{iap.users.length}</strong></span>}
+            </div>
           </div>
-          <div className="summary-chips">
-            <span className="chip">
-              IAP Status: <strong>{iap.checked ? 'Synced' : (iap.skipped ? 'Local/Offline' : 'Check warning')}</strong>
-            </span>
-            {Boolean(iap.domains?.length) && (
-              <span className="chip">IAP Domains: <code>{iap.domains.join(', ')}</code></span>
-            )}
-            {Boolean(iap.users?.length) && (
-              <span className="chip">Explicit IAP Users: <strong>{iap.users.length}</strong></span>
-            )}
-            {iap.error && <span className="pill pill-created">{iap.error}</span>}
-          </div>
-        </div>
+        </details>
       </div>
     </NavShell>
   );

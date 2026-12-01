@@ -17,6 +17,7 @@ import {
 } from '../lib/server/tickets.mjs';
 import { listWorkspaceUsers, inviteOrAddUser, updateUser, removeUser } from '../lib/server/users.mjs';
 import { authenticateRequest } from '../lib/server/auth.mjs';
+import { statusMeta, visiblePolicyLabels } from '../lib/ui-labels.js';
 import { createSign, generateKeyPairSync } from 'node:crypto';
 
 function makeFakeDb() {
@@ -445,5 +446,21 @@ describe('workspace user invites, work queues, last-action tracking & aging sort
     assert.equal(mineView.tickets.length, 1);
     assert.equal(mineView.tickets[0].id, newerIng.ticketId);
     assert.ok(mineView.tickets[0].ageMs > 0);
+    assert.equal(view.counts.attention, 3);
+
+    // Quick resolution: No action needed + statusMeta + group routing strictness + visiblePolicyLabels
+    clock = baseMs + 6_000_000;
+    const closed = await updateTicketFields(ctx, aiIng.ticketId, { status: 'resolved', resolution: 'no_action_needed' }, staffActor);
+    assert.equal(closed.resolution, 'no_action_needed');
+    assert.equal(closed.lastAction.label, 'Marked no action needed');
+    assert.equal(statusMeta(closed).label, 'No action needed');
+    assert.equal(statusMeta({ status: 'needs_review' }).label, 'Draft ready');
+    assert.deepEqual(visiblePolicyLabels(['pol_ai_hitl', 'pol_hipaa_phi', 'pol_soc2']), ['HIPAA', 'SOC 2']);
+
+    const nonGroupMsg = { from: 'vendor@example.org', to: 'agent@example.com', cc: '', deliveredTo: 'agent@example.com' };
+    assert.equal(
+      matchInboxForMessage(nonGroupMsg, [{ id: 'inb_group', address: 'support@example.com', mode: 'group_routing_mailbox', isDefault: true, enabled: true }]),
+      null,
+    );
   });
 });
