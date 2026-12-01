@@ -92,8 +92,11 @@ if ! gcloud artifacts repositories describe "$AR_REPO" --location="$REGION" --pr
     --description="Paraclete Support Desk container images" --project="$PROJECT" --quiet
 fi
 if [[ "$SKIP_BUILD" != "1" ]]; then
-  gcloud builds submit "$ROOT_DIR" --config="$ROOT_DIR/cloudbuild.json" \
+  gcloud builds submit "https://github.com/${REPO}" \
+    --git-source-revision="${COMMIT}" \
+    --config="$ROOT_DIR/cloudbuild.json" \
     --substitutions="_IMAGE=${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/app,_COMMIT=${COMMIT}" \
+    --service-account="projects/${PROJECT}/serviceAccounts/${SA_EMAIL}" \
     --region="$REGION" --project="$PROJECT" --quiet
 fi
 
@@ -129,13 +132,31 @@ for member in "serviceAccount:${AGENT_SA}" "serviceAccount:${SA_EMAIL}"; do
     --member="$member" --role="roles/run.invoker" --quiet >/dev/null
 done
 
-# UI IAP IAM: allow IAP service agent + Workspace domain users (or individual users on fallback)
+# UI IAP IAM: allow IAP service agent, installer, support-desk admin SA, and Workspace domain / staff
+INSTALLER_EMAIL="$(gcloud config get-value account 2>/dev/null || true)"
 gcloud run services add-iam-policy-binding "$UI_SVC" --region="$REGION" --project="$PROJECT" \
   --member="serviceAccount:${IAP_SA}" --role="roles/run.invoker" --quiet >/dev/null
+gcloud iap web add-iam-policy-binding --resource-type=cloud-run --region="$REGION" --service="$UI_SVC" \
+  --project="$PROJECT" --member="serviceAccount:${SA_EMAIL}" --role="roles/iap.admin" --quiet >/dev/null || true
+if [[ -n "$INSTALLER_EMAIL" && "$INSTALLER_EMAIL" == *@* ]]; then
+  gcloud iap web add-iam-policy-binding --resource-type=cloud-run --region="$REGION" --service="$UI_SVC" \
+    --project="$PROJECT" --member="user:${INSTALLER_EMAIL}" --role="roles/iap.httpsResourceAccessor" --quiet >/dev/null || true
+fi
 if [[ -n "$WS_DOMAIN" && "$WS_DOMAIN" == *.* ]]; then
   if ! gcloud iap web add-iam-policy-binding --resource-type=cloud-run --region="$REGION" --service="$UI_SVC" \
     --project="$PROJECT" --member="domain:${WS_DOMAIN}" --role="roles/iap.httpsResourceAccessor" --quiet >/dev/null 2>&1; then
-    echo "Notice: domain:${WS_DOMAIN} IAP binding skipped; grant users individually via IAP console or IAM."
+    echo "Notice: domain:${WS_DOMAIN} IAP binding failed; granting individual staff emails from host config."
+    STAFF_EMAILS="$(node -e "
+      const ws = JSON.parse(process.argv[1]||'{}');
+      const apis = ws?.fields?.last_check?.mapValue?.fields?.apis?.arrayValue?.values || [];
+      const g = apis.find(a => a?.mapValue?.fields?.api?.stringValue === 'gmail')?.mapValue?.fields;
+      const ma = g?.mail_access?.arrayValue?.values || [];
+      for (const u of ma) { const e = u?.mapValue?.fields?.email?.stringValue; if (e) console.log(e); }
+    " "$WS_DOC" 2>/dev/null || true)"
+    for staff in $STAFF_EMAILS; do
+      gcloud iap web add-iam-policy-binding --resource-type=cloud-run --region="$REGION" --service="$UI_SVC" \
+        --project="$PROJECT" --member="user:${staff}" --role="roles/iap.httpsResourceAccessor" --quiet >/dev/null || true
+    done
   fi
 fi
 
@@ -145,8 +166,8 @@ if ! gcloud pubsub topics describe "$TOPIC" --project="$PROJECT" >/dev/null 2>&1
 fi
 gcloud pubsub topics add-iam-policy-binding "$TOPIC" --project="$PROJECT" \
   --member="serviceAccount:gmail-api-push@system.gserviceaccount.com" --role="roles/pubsub.publisher" --quiet >/dev/null
-gcloud projects add-iam-policy-binding "$PROJECT" \
-  --member="serviceAccount:${PUBSUB_SA}" --role="roles/iam.serviceAccountTokenCreator" --condition=None --quiet >/dev/null || true
+gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project="$PROJECT" \
+  --member="serviceAccount:${PUBSUB_SA}" --role="roles/iam.serviceAccountTokenCreator" --quiet >/dev/null || true
 
 if ! gcloud pubsub subscriptions describe "$SUB" --project="$PROJECT" >/dev/null 2>&1; then
   gcloud pubsub subscriptions create "$SUB" --topic="$TOPIC" --project="$PROJECT" \
@@ -180,12 +201,16 @@ if [[ -n "$CUSTOM_DOMAIN" ]]; then
 fi
 NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ADDON_JSON="$(node -e "console.log(JSON.stringify({fields:{support_desk:{mapValue:{fields:{installed:{booleanValue:true},status:{stringValue:'ready'},version:{stringValue:process.argv[1]},service:{stringValue:process.argv[2]},default_url:{stringValue:process.argv[3]},worker_url:{stringValue:process.argv[4]},...(process.argv[5]?{custom_domain:{stringValue:process.argv[5]}}:{}),url:{stringValue:process.argv[6]},updated_at:{stringValue:process.argv[7]}}}}}}))" \
-  "v0.1.0" "$UI_SVC" "$UI_URL" "$WORKER_URL" "$CUSTOM_DOMAIN" "$ACTIVE_URL" "$NOW_ISO")"
+  "v0.1.1" "$UI_SVC" "$UI_URL" "$WORKER_URL" "$CUSTOM_DOMAIN" "$ACTIVE_URL" "$NOW_ISO")"
 curl -sSf -X PATCH \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" \
   -d "$ADDON_JSON" \
   "https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/(default)/documents/config/addons?updateMask.fieldPaths=support_desk" >/dev/null
+
+echo "=== Triggering initial watch registration & backfill reconcile ==="
+gcloud scheduler jobs run "support-desk-watch-renew" --location="$REGION" --project="$PROJECT" --quiet || true
+gcloud scheduler jobs run "support-desk-reconcile" --location="$REGION" --project="$PROJECT" --quiet || true
 
 echo "Support Desk deployed:"
 echo "  Portal URL (IAP): $ACTIVE_URL"
