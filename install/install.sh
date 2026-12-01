@@ -100,13 +100,37 @@ if [[ "$SKIP_BUILD" != "1" ]]; then
     --region="$REGION" --project="$PROJECT" --quiet
 fi
 
-echo "=== [4/7] Discover host Paraclete Workspace domain ==="
+echo "=== [4/7] Discover host Paraclete Workspace domain & agent metadata ==="
 TOKEN="$(gcloud auth print-access-token)"
 WS_DOC="$(curl -sSf -H "Authorization: Bearer ${TOKEN}" "https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/(default)/documents/config/workspace_account" || true)"
 WS_EMAIL="$(node -e "const d = JSON.parse(process.argv[1]||'{}'); console.log(d?.fields?.account?.stringValue || '');" "$WS_DOC" 2>/dev/null || true)"
 WS_DOMAIN="${WS_EMAIL#*@}"
 
-ENV_VARS="SUPPORT_DESK_PROJECT=${PROJECT},SUPPORT_DESK_PROJECT_NUMBER=${PROJECT_NUMBER},SUPPORT_DESK_REGION=${REGION},SUPPORT_DESK_DB=${DB_NAME},SUPPORT_DESK_BUCKET=${BUCKET},SUPPORT_DESK_DWD_SA=${DWD_SA},SUPPORT_DESK_SA=${SA_EMAIL},PARACLETE_AGENT_SA=${AGENT_SA},SUPPORT_DESK_PUBSUB_TOPIC=projects/${PROJECT}/topics/${TOPIC},SUPPORT_DESK_SERVICE=${UI_SVC}"
+PARACLETE_SVC_JSON="$(gcloud run services describe paraclete --region="$REGION" --project="$PROJECT" --format=json 2>/dev/null || true)"
+readarray -t HOST_META < <(node -e "
+  const svc = JSON.parse(process.argv[1] || '{}');
+  const env = svc?.spec?.template?.spec?.containers?.[0]?.env || [];
+  const get = (k) => (env.find((e) => e.name === k)?.value || '');
+  console.log(get('PARACLETE_AGENT_NAME'));
+  console.log(svc?.status?.url || '');
+  console.log(get('PARACLETE_BUCKET') || (process.argv[2] ? process.argv[2] + '-paraclete' : ''));
+" "$PARACLETE_SVC_JSON" "$PROJECT" 2>/dev/null || true)
+PARACLETE_AGENT_NAME="${HOST_META[0]:-}"
+PARACLETE_DASHBOARD_URL="${HOST_META[1]:-}"
+PARACLETE_BUCKET="${HOST_META[2]:-${PROJECT}-paraclete}"
+
+if gcloud storage buckets describe "gs://${PARACLETE_BUCKET}" --project="$PROJECT" >/dev/null 2>&1; then
+  gcloud storage buckets add-iam-policy-binding "gs://${PARACLETE_BUCKET}" \
+    --member="serviceAccount:${SA_EMAIL}" --role="roles/storage.objectViewer" --quiet >/dev/null || true
+fi
+
+ENV_VARS="SUPPORT_DESK_PROJECT=${PROJECT},SUPPORT_DESK_PROJECT_NUMBER=${PROJECT_NUMBER},SUPPORT_DESK_REGION=${REGION},SUPPORT_DESK_DB=${DB_NAME},SUPPORT_DESK_BUCKET=${BUCKET},SUPPORT_DESK_DWD_SA=${DWD_SA},SUPPORT_DESK_SA=${SA_EMAIL},PARACLETE_AGENT_SA=${AGENT_SA},SUPPORT_DESK_PUBSUB_TOPIC=projects/${PROJECT}/topics/${TOPIC},SUPPORT_DESK_SERVICE=${UI_SVC},PARACLETE_BUCKET=${PARACLETE_BUCKET}"
+if [[ -n "$PARACLETE_AGENT_NAME" ]]; then
+  ENV_VARS="${ENV_VARS},PARACLETE_AGENT_NAME=${PARACLETE_AGENT_NAME}"
+fi
+if [[ -n "$PARACLETE_DASHBOARD_URL" ]]; then
+  ENV_VARS="${ENV_VARS},PARACLETE_DASHBOARD_URL=${PARACLETE_DASHBOARD_URL}"
+fi
 
 echo "=== [5/7] Deploy Cloud Run worker ($WORKER_SVC) & IAP web UI ($UI_SVC) ==="
 gcloud run deploy "$WORKER_SVC" --image="$IMAGE" --region="$REGION" --project="$PROJECT" \
@@ -201,7 +225,7 @@ if [[ -n "$CUSTOM_DOMAIN" ]]; then
 fi
 NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ADDON_JSON="$(node -e "console.log(JSON.stringify({fields:{support_desk:{mapValue:{fields:{installed:{booleanValue:true},status:{stringValue:'ready'},version:{stringValue:process.argv[1]},service:{stringValue:process.argv[2]},default_url:{stringValue:process.argv[3]},worker_url:{stringValue:process.argv[4]},...(process.argv[5]?{custom_domain:{stringValue:process.argv[5]}}:{}),url:{stringValue:process.argv[6]},updated_at:{stringValue:process.argv[7]}}}}}}))" \
-  "v0.2.1" "$UI_SVC" "$UI_URL" "$WORKER_URL" "$CUSTOM_DOMAIN" "$ACTIVE_URL" "$NOW_ISO")"
+  "v0.3.0" "$UI_SVC" "$UI_URL" "$WORKER_URL" "$CUSTOM_DOMAIN" "$ACTIVE_URL" "$NOW_ISO")"
 curl -sSf -X PATCH \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" \

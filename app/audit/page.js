@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { NavShell } from '@/components/NavShell.jsx';
+import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
 import { friendlyAuditAction } from '@/lib/ui-labels.js';
 
 export default function AuditPage() {
@@ -30,6 +31,13 @@ export default function AuditPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useReportCopilotContext({
+    page: 'audit',
+    label: 'Security & Audit',
+    filterAction: filterAction.trim(),
+    filterTag: filterTag.trim(),
+  });
 
   const isAdmin = boot?.actor?.role === 'admin';
 

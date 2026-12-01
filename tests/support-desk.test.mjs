@@ -18,7 +18,17 @@ import {
 import { listWorkspaceUsers, inviteOrAddUser, updateUser, removeUser } from '../lib/server/users.mjs';
 import { authenticateRequest } from '../lib/server/auth.mjs';
 import { statusMeta, visiblePolicyLabels } from '../lib/ui-labels.js';
+import { encodeValue } from '../lib/server/firestore.mjs';
+import {
+  copilotThreadIdFor,
+  stripContextEnvelope,
+  sendCopilotMessage,
+  listCopilotMessages,
+  getCopilotPresence,
+} from '../lib/server/copilot-chat.mjs';
 import { createSign, generateKeyPairSync } from 'node:crypto';
+
+const toStored = (obj) => JSON.parse(JSON.stringify(obj));
 
 function makeFakeDb() {
   const store = new Map();
@@ -27,7 +37,7 @@ function makeFakeDb() {
     store,
     read: async (path) => (store.has(path) ? structuredClone(store.get(path)) : null),
     write: async (path, data) => {
-      const val = { ...structuredClone(data), _updateTime: `t-${seq++}` };
+      const val = { ...toStored(data), _updateTime: `t-${seq++}` };
       store.set(path, val);
       return structuredClone(val);
     },
@@ -38,7 +48,7 @@ function makeFakeDb() {
         err.name = 'ConflictError';
         throw err;
       }
-      const val = { ...structuredClone(data), _updateTime: `t-${seq++}` };
+      const val = { ...toStored(data), _updateTime: `t-${seq++}` };
       store.set(path, val);
       return structuredClone(val);
     },
@@ -50,13 +60,13 @@ function makeFakeDb() {
         err.name = 'ConflictError';
         throw err;
       }
-      const val = { ...structuredClone(data), _updateTime: `t-${seq++}` };
+      const val = { ...toStored(data), _updateTime: `t-${seq++}` };
       store.set(path, val);
       return structuredClone(val);
     },
     patchFields: async (path, fields) => {
       const cur = store.get(path) || {};
-      const val = { ...cur, ...structuredClone(fields), _updateTime: `t-${seq++}` };
+      const val = { ...cur, ...toStored(fields), _updateTime: `t-${seq++}` };
       store.set(path, val);
       return structuredClone(val);
     },
@@ -72,13 +82,26 @@ function makeFakeDb() {
       }
       return out;
     },
-    query: async ({ collectionId, filters = [] }) => {
+    query: async ({ collectionId, filters = [], orderBy = null, limit = 100 } = {}) => {
+      const norm = (val) => (val instanceof Date ? val.toISOString() : val);
       const out = [];
       for (const [k, v] of store.entries()) {
         if (!k.startsWith(`${collectionId}/`)) continue;
-        if (filters.every((f) => v[f.field] === f.value)) out.push(structuredClone(v));
+        const ok = filters.every((f) => {
+          const lhs = v[f.field];
+          const rhs = norm(f.value);
+          if (f.op === 'IN') return Array.isArray(rhs) && rhs.includes(lhs);
+          if (f.op === 'LESS_THAN') return String(lhs || '') < String(rhs || '');
+          if (f.op === 'GREATER_THAN_OR_EQUAL') return String(lhs || '') >= String(rhs || '');
+          return lhs === rhs;
+        });
+        if (ok) out.push(structuredClone(v));
       }
-      return out;
+      if (orderBy?.field) {
+        const dir = orderBy.direction === 'ASCENDING' ? 1 : -1;
+        out.sort((a, b) => String(a[orderBy.field] || '').localeCompare(String(b[orderBy.field] || '')) * dir);
+      }
+      return out.slice(0, limit);
     },
   };
 }
@@ -462,5 +485,112 @@ describe('workspace user invites, work queues, last-action tracking & aging sort
       matchInboxForMessage(nonGroupMsg, [{ id: 'inb_group', address: 'support@example.com', mode: 'group_routing_mailbox', isDefault: true, enabled: true }]),
       null,
     );
+  });
+});
+
+describe('slide-out copilot chat with live view context', () => {
+  test('encodes Date timestamps natively and injects live ticket context cleanly while displaying clean user prompts', async () => {
+    assert.deepEqual(encodeValue(new Date('2026-12-01T18:00:00Z')), { timestampValue: '2026-12-01T18:00:00.000Z' });
+
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    let clock = Date.parse('2026-12-01T18:00:00Z');
+    const ctx = {
+      db,
+      defaultDb,
+      config: { agentName: 'Ava', pubsubTopic: '' },
+      now: () => clock,
+    };
+
+    await db.write('org_settings/default', { agentName: 'Ava', primaryDomain: 'example.com' });
+    await db.write('tickets/tkt_1', {
+      id: 'tkt_1',
+      ticketNumber: 'TKT-1001',
+      inboxId: 'inb_support',
+      inboxAddress: 'support@example.com',
+      subject: 'Login locked after reset',
+      requester: { email: 'user@example.org', name: 'Pat User' },
+      status: 'new',
+      priority: 'high',
+      matchedPolicies: ['pol_soc2'],
+      createdAt: '2026-12-01T17:00:00.000Z',
+      lastMessageAt: '2026-12-01T17:00:00.000Z',
+    });
+    await db.write('tickets/tkt_2', {
+      id: 'tkt_2',
+      ticketNumber: 'TKT-1002',
+      inboxId: 'inb_support',
+      inboxAddress: 'support@example.com',
+      subject: 'Billing invoice copy',
+      requester: { email: 'billing@example.org', name: 'Sam' },
+      status: 'open',
+      priority: 'low',
+      createdAt: '2026-12-01T17:10:00.000Z',
+      lastMessageAt: '2026-12-01T17:10:00.000Z',
+    });
+
+    const actor = { type: 'human', email: 'alex@example.com', displayName: 'Alex', role: 'admin' };
+    const threadId = copilotThreadIdFor('Alex@Example.com');
+    assert.match(threadId, /^desk-[0-9a-f]{32}$/);
+
+    const sent1 = await sendCopilotMessage(ctx, actor, {
+      text: 'Draft a helpful reply',
+      context: { page: 'ticket', ticketId: 'tkt_1' },
+    });
+    assert.equal(sent1.message.text, 'Draft a helpful reply');
+    assert.equal(sent1.message.view_context.ticketNumber, 'TKT-1001');
+
+    // Stored Firestore message carries authoritative `<support_desk_context>` block for the agent
+    const storedRows = await defaultDb.listCollection('messages');
+    assert.equal(storedRows.length, 1);
+    assert.match(storedRows[0].text, /<support_desk_context>[\s\S]*TKT-1001 \(id: tkt_1\)[\s\S]*Login locked after reset[\s\S]*<\/support_desk_context>/);
+    assert.equal(stripContextEnvelope(storedRows[0].text), 'Draft a helpful reply');
+
+    // Cooldown (<2s) rejects rapid repeat
+    await assert.rejects(
+      sendCopilotMessage(ctx, actor, { text: 'Second msg', context: { page: 'ticket', ticketId: 'tkt_1' } }),
+      (err) => err.status === 429,
+    );
+
+    // Asking same prompt on a different ticket after cooldown succeeds because screen context differs
+    clock += 5000;
+    const sent2 = await sendCopilotMessage(ctx, actor, {
+      text: 'Draft a helpful reply',
+      context: { page: 'ticket', ticketId: 'tkt_2' },
+    });
+    assert.equal(sent2.message.view_context.ticketNumber, 'TKT-1002');
+
+    // Agent replies in same thread
+    clock += 5000;
+    await defaultDb.write('messages/agent_reply_1', {
+      sender: 'agent',
+      sender_name: 'Ava',
+      text: 'Saved draft for **TKT-1001**.',
+      timestamp: new Date(clock).toISOString(),
+      processed: true,
+      thread_id: threadId,
+      attachments: [{ name: 'report.pdf', size: 1200, gcsPath: 'files/out/w-1/report.pdf' }],
+    });
+
+    const listed = await listCopilotMessages(ctx, actor);
+    assert.equal(listed.messages.length, 3);
+    assert.equal(listed.messages[0].text, 'Draft a helpful reply');
+    assert.equal(listed.messages[2].from, 'agent');
+    assert.equal(listed.messages[2].attachments[0].downloadable, true);
+
+    // Presence reports active missions addressed to this copilot thread
+    await defaultDb.write('work/w_active', {
+      id: 'w_active',
+      type: 'M',
+      status: 'active',
+      title: 'Drafting reply for TKT-1001',
+      created_at: new Date(clock).toISOString(),
+      source_meta: { address: { channel: 'dashboard', thread: threadId } },
+      _cp_spine: [{ status: 'complete', outcome: 'Read ticket' }, { status: 'active', outcome: 'Saving draft' }],
+    });
+    const presence = await getCopilotPresence(ctx, actor);
+    assert.equal(presence.missions.length, 1);
+    assert.equal(presence.missions[0].progress.done, 1);
+    assert.equal(presence.missions[0].progress.total, 2);
   });
 });

@@ -1,4 +1,5 @@
 import { Geist, Geist_Mono } from 'next/font/google';
+import { CopilotProvider } from '@/components/CopilotContext.jsx';
 import './globals.css';
 
 const sans = Geist({ subsets: ['latin'], variable: '--font-sans', display: 'swap' });
@@ -15,7 +16,9 @@ export const metadata = {
 export default function RootLayout({ children }) {
   return (
     <html lang="en" className={`${sans.variable} ${mono.variable}`}>
-      <body>{children}</body>
+      <body>
+        <CopilotProvider>{children}</CopilotProvider>
+      </body>
     </html>
   );
 }

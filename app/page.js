@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { NavShell } from '@/components/NavShell.jsx';
+import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
 import { formatAgoLong, hueFor, statusMeta, visiblePolicyLabels } from '@/lib/ui-labels.js';
 
 const VIEWS = [
@@ -79,8 +80,25 @@ export default function QueuePage() {
   useEffect(() => {
     load();
     const id = setInterval(load, 20_000);
-    return () => clearInterval(id);
+    const onRefresh = () => load();
+    window.addEventListener('support-desk:refresh', onRefresh);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('support-desk:refresh', onRefresh);
+    };
   }, [load]);
+
+  const currentViewObj = VIEWS.find((v) => v.key === view) || VIEWS[0];
+  useReportCopilotContext({
+    page: 'queue',
+    label: `Queue · ${currentViewObj.label}`,
+    view,
+    viewLabel: currentViewObj.label,
+    inboxId,
+    assigneeFilter,
+    sort,
+    search: search.trim(),
+  });
 
   async function syncNow() {
     setSyncing(true);
@@ -123,7 +141,6 @@ export default function QueuePage() {
   const byAssignee = data.byAssignee || {};
   const canEdit = boot?.actor?.role !== 'viewer';
   const visibleViews = VIEWS.filter((v) => !v.optional || (counts[v.countKey] || 0) > 0 || view === v.key);
-  const currentViewObj = VIEWS.find((v) => v.key === view) || VIEWS[0];
 
   return (
     <NavShell actor={boot?.actor} org={boot?.org}>

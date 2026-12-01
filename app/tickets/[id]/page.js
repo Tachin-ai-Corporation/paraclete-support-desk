@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, use } from 'react';
 import Link from 'next/link';
 import { NavShell } from '@/components/NavShell.jsx';
+import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
 import { formatAgoLong, friendlyAuditAction, statusMeta, visiblePolicyLabels } from '@/lib/ui-labels.js';
 
 export default function TicketDetailPage({ params }) {
@@ -29,9 +30,22 @@ export default function TicketDetailPage({ params }) {
 
   useEffect(() => {
     load();
+    const onRefresh = () => load();
+    window.addEventListener('support-desk:refresh', onRefresh);
+    return () => window.removeEventListener('support-desk:refresh', onRefresh);
   }, [load]);
 
   const t = data?.ticket;
+  useReportCopilotContext(
+    t
+      ? {
+          page: 'ticket',
+          ticketId: t.id,
+          ticketNumber: t.ticketNumber,
+          label: `${t.ticketNumber} · ${t.subject}`,
+        }
+      : { page: 'ticket', ticketId: id, label: `Ticket ${id}` },
+  );
   const draftKey = t?.activeDraft?.body ? `${t.id}:${t.activeDraft.revision || 1}` : '';
 
   // Pre-fill the reply composer with the AI draft when first opened (without clobbering manual edits)

@@ -1,10 +1,21 @@
 'use client';
 
+import { useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { useCopilot } from './CopilotContext.jsx';
 
 export function NavShell({ actor, org, children }) {
   const path = usePathname() || '/';
+  const copilot = useCopilot();
+  const syncBootstrapMeta = copilot?.syncBootstrapMeta;
+
+  useEffect(() => {
+    if (syncBootstrapMeta && (actor || org)) {
+      syncBootstrapMeta({ actor, org });
+    }
+  }, [syncBootstrapMeta, actor, org]);
+
   const links = [
     { href: '/', label: 'Queue', match: (p) => p === '/' || p.startsWith('/tickets') },
     { href: '/team', label: 'Team', match: (p) => p.startsWith('/team') },
@@ -12,6 +23,8 @@ export function NavShell({ actor, org, children }) {
     { href: '/settings', label: 'Settings', match: (p) => p.startsWith('/settings') },
   ];
 
+  const agentName = org?.agentName || copilot?.agentName || 'Agent';
+  const isBusy = Boolean(copilot?.missions?.length || copilot?.reply?.kind === 'thinking' || copilot?.reply?.kind === 'working');
   const displayName = actor?.displayName?.trim() || actor?.email || 'Support Team';
   const initial = displayName.charAt(0).toUpperCase() || 'S';
 
@@ -34,6 +47,20 @@ export function NavShell({ actor, org, children }) {
           </nav>
 
           <div className="header-actions">
+            {copilot && (
+              <button
+                type="button"
+                className={`btn btn-sm ${copilot.isOpen ? 'btn-primary' : 'btn-secondary'} copilot-toggle`}
+                onClick={copilot.toggleOpen}
+                aria-expanded={copilot.isOpen}
+                title={`Ask ${agentName} Copilot (Ctrl/⌘ + K)`}
+              >
+                <span className="orb" style={{ width: 14, height: 14 }} aria-hidden="true" />
+                <span>Ask {agentName}</span>
+                {isBusy && <span className="copilot-live-dot" aria-label="Working" />}
+              </button>
+            )}
+
             {org?.agentDashboardUrl && (
               <a
                 href={org.agentDashboardUrl}
@@ -41,7 +68,7 @@ export function NavShell({ actor, org, children }) {
                 rel="noopener noreferrer"
                 className="btn btn-ghost btn-sm"
               >
-                {org.agentName || 'Agent'} ↗
+                {agentName} ↗
               </a>
             )}
             <details className="account">

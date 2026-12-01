@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { NavShell } from '@/components/NavShell.jsx';
+import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
 import { formatAgo, hueFor } from '@/lib/ui-labels.js';
 
 const STATUS_PILL = {
@@ -30,7 +31,12 @@ export default function TeamPage() {
 
   useEffect(() => {
     load();
+    const onRefresh = () => load();
+    window.addEventListener('support-desk:refresh', onRefresh);
+    return () => window.removeEventListener('support-desk:refresh', onRefresh);
   }, [load]);
+
+  useReportCopilotContext({ page: 'team', label: 'Team & Workspace Access' });
 
   const isAdmin = boot?.actor?.role === 'admin';
   const primaryDomain = boot?.org?.primaryDomain || data?.access?.allowedDomains?.[0] || 'example.com';

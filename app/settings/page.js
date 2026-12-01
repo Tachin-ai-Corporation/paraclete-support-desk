@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { NavShell } from '@/components/NavShell.jsx';
+import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
 
 export default function SettingsPage() {
   const [boot, setBoot] = useState(null);
@@ -20,6 +21,8 @@ export default function SettingsPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useReportCopilotContext({ page: 'settings', label: 'Inboxes & Settings' });
 
   const primaryDomain = boot?.org?.primaryDomain || 'example.com';
 
