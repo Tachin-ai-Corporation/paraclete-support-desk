@@ -594,3 +594,136 @@ describe('slide-out copilot chat with live view context', () => {
     assert.equal(presence.missions[0].progress.total, 2);
   });
 });
+
+describe('app noreply ingestion, body sender unwrap & internal requester classification', () => {
+  test('ingests noreply app feedback, recovers stale message_index, skips bounces, and treats colleague new messages as new', async () => {
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    let tick = Date.parse('2026-12-01T19:00:00Z');
+    const ctx = {
+      db,
+      defaultDb,
+      config: { pubsubTopic: '' },
+      now: () => tick,
+      workspace: { getMessage: async () => ({}), sendReply: async () => ({ id: 'sent-x' }) },
+    };
+    await db.write('org_settings/default', { primaryDomain: 'example.com', allowedDomains: ['example.com'], wakeAgentOnNewTicket: false });
+    await db.write('inboxes/inb_support', {
+      id: 'inb_support',
+      address: 'support@example.com',
+      watchedMailbox: 'agent@example.com',
+      sendAsFrom: 'support@example.com',
+      mode: 'group_routing_mailbox',
+      isDefault: true,
+      enabled: true,
+      autoTriageEnabled: false,
+    });
+
+    // Simulate a stale unlinked message_index lock (>60s old) from prior skipped version
+    await db.write('message_index/msg-noreply-app', {
+      gmailMessageId: 'msg-noreply-app',
+      gmailThreadId: 'th-noreply-app',
+      ingestedAt: new Date(tick - 120_000).toISOString(),
+    });
+
+    const appIng = await ingestParsedMessage(ctx, {
+      id: 'msg-noreply-app',
+      threadId: 'th-noreply-app',
+      labelIds: ['INBOX', 'UNREAD'],
+      from: 'noreply@example.org',
+      replyTo: 'noreply@example.org',
+      to: 'support@example.com',
+      listId: '<support.example.com>',
+      subject: 'PCP app feedback — Clinic Test',
+      textBody: 'Test\n----\nFrom: Jane Doctor <jane@example.net>\nOrganization: Clinic Test',
+      internalDate: tick,
+    });
+    assert.equal(appIng.ingested, true);
+    const appTicket = await db.read(`tickets/${appIng.ticketId}`);
+    assert.equal(appTicket.status, 'new');
+    assert.equal(appTicket.requester.email, 'jane@example.net');
+    assert.equal(appTicket.requester.name, 'Jane Doctor');
+    assert.equal(appTicket.requester.relayedBy, 'noreply@example.org');
+
+    // Pure noreply without body email still creates ticket, with blockAutoReply=true
+    tick += 5000;
+    const alertIng = await ingestParsedMessage(ctx, {
+      id: 'msg-noreply-alert',
+      threadId: 'th-noreply-alert',
+      labelIds: ['INBOX'],
+      from: 'no-reply@example.org',
+      to: 'support@example.com',
+      listId: '<support.example.com>',
+      subject: 'Monitor Alert',
+      textBody: 'Latency threshold crossed.',
+      internalDate: tick,
+    });
+    assert.equal(alertIng.ingested, true);
+    const alertTicket = await db.read(`tickets/${alertIng.ticketId}`);
+    assert.equal(alertTicket.status, 'new');
+    assert.equal(alertTicket.blockAutoReply, true);
+
+    // Mailer-daemon bounce MUST still be skipped
+    const bounceIng = await ingestParsedMessage(ctx, {
+      id: 'msg-bounce',
+      threadId: 'th-bounce',
+      labelIds: ['INBOX'],
+      from: 'mailer-daemon@example.org',
+      to: 'support@example.com',
+      listId: '<support.example.com>',
+      returnPath: '<>',
+      subject: 'Delivery Status Notification (Failure)',
+      textBody: 'User unknown',
+      internalDate: tick,
+    });
+    assert.equal(bounceIng.skipped, true);
+
+    // Same-domain colleague starting a brand-new thread To: support@example.com -> 'new' / external!
+    tick += 5000;
+    const colIng = await ingestParsedMessage(ctx, {
+      id: 'msg-colleague-new',
+      threadId: 'th-colleague',
+      labelIds: ['INBOX'],
+      from: 'Colleague <colleague@example.com>',
+      to: 'support@example.com',
+      listId: '<support.example.com>',
+      subject: 'Internal Test Email',
+      textBody: 'Testing queue visibility',
+      internalDate: tick,
+    });
+    assert.equal(colIng.ingested, true);
+    const colTicket1 = await db.read(`tickets/${colIng.ticketId}`);
+    assert.equal(colTicket1.status, 'new');
+    assert.equal(colTicket1.lastAction.scope, 'external');
+
+    // Another teammate replying on that thread -> moves to waiting_on_customer (internal)
+    tick += 5000;
+    await ingestParsedMessage(ctx, {
+      id: 'msg-helper-reply',
+      threadId: 'th-colleague',
+      labelIds: ['INBOX'],
+      from: 'Helper <helper@example.com>',
+      to: 'colleague@example.com, support@example.com',
+      listId: '<support.example.com>',
+      subject: 'Re: Internal Test Email',
+      textBody: 'Got it, working on this.',
+      internalDate: tick,
+    });
+    const colTicket2 = await db.read(`tickets/${colIng.ticketId}`);
+    assert.equal(colTicket2.status, 'waiting_on_customer');
+    assert.equal(colTicket2.lastAction.scope, 'internal');
+
+    // Standalone SENT invite from support@example.com to a teammate does NOT create a ticket
+    const sentInvite = await ingestParsedMessage(ctx, {
+      id: 'msg-sent-invite',
+      threadId: 'th-invite',
+      labelIds: ['SENT'],
+      from: 'support@example.com',
+      to: 'newstaff@example.com',
+      subject: 'Invitation to Ava Support Desk',
+      textBody: 'Welcome!',
+      internalDate: tick,
+    });
+    assert.equal(sentInvite.skipped, true);
+  });
+});

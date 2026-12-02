@@ -1,6 +1,6 @@
 {
   "name": "paraclete-support-desk",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Generic optional multi-inbox support ticketing, AI copilot, and tamper-evident security audit add-on for Paraclete.",
   "license": "MIT",
