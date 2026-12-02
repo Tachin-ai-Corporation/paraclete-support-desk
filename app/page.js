@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { NavShell } from '@/components/NavShell.jsx';
 import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
 import { formatAgoLong, hueFor, statusMeta, visiblePolicyLabels } from '@/lib/ui-labels.js';
@@ -23,6 +24,7 @@ const SORT_OPTIONS = [
 ];
 
 export default function QueuePage() {
+  const router = useRouter();
   const [boot, setBoot] = useState(null);
   const [view, setView] = useState('open');
   const [inboxId, setInboxId] = useState('');
@@ -253,13 +255,21 @@ export default function QueuePage() {
                   ? 'age-overdue'
                   : (!isInactive && ageMs > 14_400_000 ? 'age-warn' : '');
 
+                const ticketHref = `/tickets/${encodeURIComponent(t.id)}`;
+                function handleRowClick(e) {
+                  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                  if (e.target.closest('a, button, summary, details, input, select, textarea, label')) return;
+                  if (typeof window !== 'undefined' && window.getSelection?.()?.toString().trim()) return;
+                  router.push(ticketHref);
+                }
+
                 return (
-                  <li key={t.id} className="ticket-row">
+                  <li key={t.id} className="ticket-row" onClick={handleRowClick}>
                     <div className="ticket-main">
                       <span className="user-mark" style={{ '--hue': hueFor(t.requester?.email || t.id) }} aria-hidden="true">
                         {senderName.charAt(0).toUpperCase()}
                       </span>
-                      <Link href={`/tickets/${encodeURIComponent(t.id)}`} className="ticket-main-link">
+                      <Link href={ticketHref} className="ticket-main-link">
                         <div className="ticket-meta-line">
                           <span className="ticket-sender">{senderName}</span>
                           <span>·</span>

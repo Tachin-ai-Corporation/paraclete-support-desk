@@ -1298,6 +1298,7 @@ main {
   gap: 14px 20px;
   padding: 15px 20px;
   border-top: 1px solid var(--border);
+  cursor: pointer;
   transition: background-color 0.12s;
 }
 

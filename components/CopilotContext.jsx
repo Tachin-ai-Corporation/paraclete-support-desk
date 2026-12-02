@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { CopilotDrawer } from './CopilotDrawer.jsx';
 
 const AWAIT_REPLY_MS = 3 * 60_000;
@@ -250,15 +250,25 @@ export function CopilotProvider({ children }) {
   }, [includeContext, viewContext, refreshPresence]);
 
   const reply = computeReplyState({ messages, missions, sending: Boolean(pending), now: tickNow });
+  const toggleOpen = useCallback(() => setIsOpen((v) => !v), []);
 
-  const value = {
+  // Deduplicate identical view contexts so reporting screen state never causes redundant renders
+  const reportViewContext = useCallback((nextObj) => {
+    setViewContext((prev) => {
+      const prevKey = JSON.stringify(prev || null);
+      const nextKey = JSON.stringify(nextObj || null);
+      return prevKey === nextKey ? prev : (nextObj || null);
+    });
+  }, []);
+
+  const value = useMemo(() => ({
     isOpen,
     setIsOpen,
-    toggleOpen: () => setIsOpen((v) => !v),
+    toggleOpen,
     includeContext,
     setIncludeContext,
     viewContext,
-    setViewContext,
+    setViewContext: reportViewContext,
     syncBootstrapMeta,
     agentName: meta.agentName,
     agentDashboardUrl: meta.agentDashboardUrl,
@@ -272,7 +282,26 @@ export function CopilotProvider({ children }) {
     earlier,
     loadEarlier,
     sendMessage,
-  };
+  }), [
+    isOpen,
+    toggleOpen,
+    includeContext,
+    viewContext,
+    reportViewContext,
+    syncBootstrapMeta,
+    meta.agentName,
+    meta.agentDashboardUrl,
+    meta.actor,
+    messages,
+    missions,
+    pending,
+    reply,
+    loading,
+    error,
+    earlier,
+    loadEarlier,
+    sendMessage,
+  ]);
 
   return (
     <CopilotCtx.Provider value={value}>
@@ -289,10 +318,11 @@ export function useCopilot() {
 /** Reports what the signed-in user is currently viewing into the persistent Copilot drawer. */
 export function useReportCopilotContext(ctxObj) {
   const copilot = useCopilot();
+  const setViewContext = copilot?.setViewContext;
   const serialized = JSON.stringify(ctxObj || null);
 
   useEffect(() => {
-    if (!copilot?.setViewContext) return;
-    copilot.setViewContext(serialized ? JSON.parse(serialized) : null);
-  }, [copilot, serialized]);
+    if (!setViewContext) return;
+    setViewContext(serialized ? JSON.parse(serialized) : null);
+  }, [setViewContext, serialized]);
 }
