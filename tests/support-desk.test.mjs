@@ -725,5 +725,47 @@ describe('app noreply ingestion, body sender unwrap & internal requester classif
       internalDate: tick,
     });
     assert.equal(sentInvite.skipped, true);
+
+    // Enable agent wakeups to verify stale messages do NOT wake the agent while genuinely newer replies DO
+    await db.patchFields('org_settings/default', { wakeAgentOnNewTicket: true });
+    await db.patchFields('inboxes/inb_support', { autoTriageEnabled: true });
+
+    // Re-ingesting an older message on a waiting_on_customer ticket must NOT falsely reopen it or wake the agent
+    const beforeIntakes = (await defaultDb.listCollection('intake')).length;
+    const staleReingest = await ingestParsedMessage(ctx, {
+      id: 'msg-colleague-older-copy',
+      threadId: 'th-colleague',
+      labelIds: ['INBOX'],
+      from: 'Colleague <colleague@example.com>',
+      to: 'support@example.com',
+      listId: '<support.example.com>',
+      subject: 'Internal Test Email',
+      textBody: 'Earlier duplicate copy',
+      internalDate: tick - 30_000,
+    });
+    assert.equal(staleReingest.ingested, true);
+    assert.equal(staleReingest.reopened, false);
+    assert.equal((await db.read(`tickets/${colIng.ticketId}`)).status, 'waiting_on_customer');
+    assert.equal((await defaultDb.listCollection('intake')).length, beforeIntakes);
+
+    // A genuinely newer customer reply DOES reopen it and marks source_meta.automated = true
+    tick += 10_000;
+    const realReply = await ingestParsedMessage(ctx, {
+      id: 'msg-colleague-followup',
+      threadId: 'th-colleague',
+      labelIds: ['INBOX'],
+      from: 'Colleague <colleague@example.com>',
+      to: 'support@example.com',
+      listId: '<support.example.com>',
+      subject: 'Re: Internal Test Email',
+      textBody: 'Actually one more question.',
+      internalDate: tick,
+    });
+    assert.equal(realReply.reopened, true);
+    assert.equal((await db.read(`tickets/${colIng.ticketId}`)).status, 'reopened');
+    const intakesAfter = await defaultDb.listCollection('intake');
+    const reopenIntake = intakesAfter.find((i) => i.id.includes('msg-colleague-followup'));
+    assert.ok(reopenIntake);
+    assert.equal(reopenIntake.source_meta.automated, true);
   });
 });
