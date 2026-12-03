@@ -17,6 +17,7 @@ export const GET = apiHandler(async ({ req, ctx, actor }) => {
     q: sp.get('q') || '',
     sort: sp.get('sort') || 'aging_desc',
     limit: sp.get('limit') || 100,
+    detail: sp.get('detail') || 'full',
     nowMs: ctx.now(),
   });
 });

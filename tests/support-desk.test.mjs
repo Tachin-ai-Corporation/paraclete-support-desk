@@ -13,7 +13,9 @@ import {
   addInternalNote,
   updateTicketFields,
   deriveTicketLastAction,
+  enrichTicketForView,
   queryTicketsView,
+  refreshSlaBreaches,
 } from '../lib/server/tickets.mjs';
 import { listWorkspaceUsers, inviteOrAddUser, updateUser, removeUser } from '../lib/server/users.mjs';
 import { authenticateRequest } from '../lib/server/auth.mjs';
@@ -767,5 +769,52 @@ describe('app noreply ingestion, body sender unwrap & internal requester classif
     const reopenIntake = intakesAfter.find((i) => i.id.includes('msg-colleague-followup'));
     assert.ok(reopenIntake);
     assert.equal(reopenIntake.source_meta.automated, true);
+  });
+
+  test('computes live sla.breached, persists overdue breaches, and compacts list rows when detail=compact', async () => {
+    const nowMs = Date.parse('2026-12-03T15:00:00Z');
+    const overdue = {
+      id: 'tkt_overdue',
+      ticketNumber: 'TKT-2001',
+      status: 'needs_review',
+      priority: 'high',
+      subject: 'Urgent fax issue',
+      createdAt: '2026-12-02T20:00:00Z',
+      lastMessageAt: '2026-12-02T20:00:00Z',
+      sla: { firstInboundAt: '2026-12-02T20:00:00Z', firstResponseDueAt: '2026-12-03T04:00:00Z', firstRespondedAt: null, breached: false },
+      activeDraft: { revision: 1, updatedAt: '2026-12-03T14:00:00Z', body: 'Long draft text', initialBody: 'Long draft text' },
+      _name: 'projects/p/databases/support-desk/documents/tickets/tkt_overdue',
+      _updateTime: '2026-12-03T14:00:00Z',
+    };
+    const resolved = {
+      id: 'tkt_done',
+      ticketNumber: 'TKT-2002',
+      status: 'resolved',
+      priority: 'medium',
+      subject: 'Done item',
+      createdAt: '2026-12-01T10:00:00Z',
+      lastMessageAt: '2026-12-01T10:00:00Z',
+      sla: { firstInboundAt: '2026-12-01T10:00:00Z', firstResponseDueAt: '2026-12-01T18:00:00Z', firstRespondedAt: null, breached: false },
+    };
+
+    const viewEnriched = enrichTicketForView(overdue, nowMs);
+    assert.equal(viewEnriched.sla.breached, true);
+    assert.equal(enrichTicketForView(resolved, nowMs).sla.breached, false);
+
+    const compact = queryTicketsView([overdue, resolved], { detail: 'compact', nowMs });
+    const row = compact.tickets.find((t) => t.id === 'tkt_overdue');
+    assert.equal(row.sla.breached, true);
+    assert.equal(row.hasDraft, true);
+    assert.equal(row.draftRevision, 1);
+    assert.equal(row.activeDraft, undefined);
+    assert.equal(row._name, undefined);
+
+    const db = makeFakeDb();
+    await db.write('tickets/tkt_overdue', overdue);
+    await db.write('tickets/tkt_done', resolved);
+    const updated = await refreshSlaBreaches({ db, now: () => nowMs });
+    assert.equal(updated, 1);
+    assert.equal((await db.read('tickets/tkt_overdue')).sla.breached, true);
+    assert.equal((await db.read('tickets/tkt_done')).sla.breached, false);
   });
 });
