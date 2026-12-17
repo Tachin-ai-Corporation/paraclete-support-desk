@@ -8,6 +8,7 @@ import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
 export default function SettingsPage() {
   const [boot, setBoot] = useState(null);
   const [health, setHealth] = useState({});
+  const [aliasDrafts, setAliasDrafts] = useState({});
   const [customDomain, setCustomDomain] = useState('');
   const [newAddress, setNewAddress] = useState('');
   const [statusMsg, setStatusMsg] = useState(null);
@@ -16,6 +17,13 @@ export default function SettingsPage() {
     const b = await fetch('/api/v1/bootstrap').then((r) => r.json());
     setBoot(b);
     setCustomDomain(b?.org?.customDomain || '');
+    setAliasDrafts((prev) => {
+      const next = { ...prev };
+      for (const inb of b?.inboxes || []) {
+        if (!(inb.id in next)) next[inb.id] = (inb.aliases || []).join(', ');
+      }
+      return next;
+    });
   }, []);
 
   useEffect(() => {
@@ -46,6 +54,24 @@ export default function SettingsPage() {
       text: res.ok ? `Connected ${newAddress}` : res.error,
     });
     setNewAddress('');
+    await load();
+  }
+
+  async function saveAliases(id) {
+    const raw = aliasDrafts[id] || '';
+    const aliases = raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const res = await fetch(`/api/v1/inboxes/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ aliases }),
+    }).then((r) => r.json());
+    if (res.ok) {
+      setAliasDrafts((prev) => ({ ...prev, [id]: (res.inbox?.aliases || aliases).join(', ') }));
+    }
+    setStatusMsg({
+      type: res.ok ? 'success' : 'danger',
+      text: res.ok ? 'Updated forwarded group aliases.' : (res.error || 'Could not update aliases'),
+    });
     await load();
   }
 
@@ -99,6 +125,21 @@ export default function SettingsPage() {
               </div>
               <div className="muted" style={{ fontSize: '0.82rem' }}>
                 Routed through <code>{inb.watchedMailbox}</code> · Replies sent from <code>{inb.sendAsFrom}</code>
+              </div>
+              <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <input
+                  className="input"
+                  style={{ maxWidth: 360 }}
+                  placeholder="Forwarded / group aliases (e.g. support@example.org)"
+                  value={aliasDrafts[inb.id] ?? (inb.aliases || []).join(', ')}
+                  onChange={(e) => setAliasDrafts((prev) => ({ ...prev, [inb.id]: e.target.value }))}
+                />
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => saveAliases(inb.id)}>
+                  Save aliases
+                </button>
+              </div>
+              <div className="muted" style={{ fontSize: '0.78rem' }}>
+                Trusted Google Group or legacy domain addresses that forward into this inbox (prevents double-group DMARC false positives in Spam).
               </div>
               {health[inb.id] && (
                 <details className="disclosure">

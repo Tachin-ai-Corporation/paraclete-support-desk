@@ -4,7 +4,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { recordAuditEvent, verifyEventsIntegrity, queryAuditEvents } from '../lib/server/audit.mjs';
 import { evaluatePolicies } from '../lib/server/policies.mjs';
-import { parseGmailMessage, resolveEffectiveSender, matchInboxForMessage, sanitizeEmailHtml, buildOutboundMime } from '../lib/server/dwd-gmail.mjs';
+import { parseGmailMessage, resolveEffectiveSender, matchInboxForMessage, sanitizeEmailHtml, buildOutboundMime, detectRelayedGroupDmarcFalsePositive } from '../lib/server/dwd-gmail.mjs';
 import {
   ingestParsedMessage,
   sendReply,
@@ -816,5 +816,120 @@ describe('app noreply ingestion, body sender unwrap & internal requester classif
     assert.equal(updated, 1);
     assert.equal((await db.read('tickets/tkt_overdue')).sla.breached, true);
     assert.equal((await db.read('tickets/tkt_done')).sla.breached, false);
+  });
+
+  test('detects relayed-group DMARC false positives when alias is configured, flags unconfigured relays, and blocks TRASH/unauthenticated mail', async () => {
+    const rawRelayed = {
+      id: 'msg-relayed-dsar',
+      threadId: 'th-relayed-dsar',
+      labelIds: ['UNREAD', 'SPAM'],
+      snippet: 'Subject Access Request',
+      internalDate: String(Date.parse('2026-12-17T15:48:39Z')),
+      payload: {
+        mimeType: 'text/plain',
+        headers: [
+          { name: 'From', value: 'Customer <customer@example.net>' },
+          { name: 'To', value: 'support@example.org' },
+          { name: 'Subject', value: 'Formal Request for Genetic Data Recovery' },
+          { name: 'List-Id', value: '<support.example.com>' },
+          { name: 'Mailing-list', value: 'list support@example.com' },
+          {
+            name: 'Authentication-Results',
+            value: 'mx.google.com; arc=pass (i=5 spf=pass spfdomain=example.org dkim=pass dkdomain=example.org); spf=pass smtp.mailfrom=support+bnc@example.com; dmarc=fail',
+          },
+          {
+            name: 'ARC-Authentication-Results',
+            value: 'i=2; mx.google.com; dkim=pass header.i=@example.net; spf=pass smtp.mailfrom=customer@example.net; dmarc=pass header.from=example.net',
+          },
+        ],
+        body: {
+          data: Buffer.from('I attempted to submit a Subject Access Request and request a complete copy of my raw DNA data.').toString('base64url'),
+        },
+      },
+    };
+    const parsed = parseGmailMessage(rawRelayed);
+    assert.ok(parsed.authenticationResults.includes('dmarc=fail'));
+    assert.equal(parsed.arcAuthenticationResults.length, 1);
+
+    const configured = detectRelayedGroupDmarcFalsePositive(parsed, {
+      groupAddresses: ['support@example.com'],
+      trustedRelayAliases: ['support@example.org'],
+    });
+    assert.equal(configured.isFalsePositive, true);
+    assert.equal(configured.reason, 'relayed_group_dmarc_fail');
+    assert.equal(configured.relayDomain, 'example.org');
+    assert.equal(configured.matchedAlias, 'support@example.org');
+
+    const unconfigured = detectRelayedGroupDmarcFalsePositive(parsed, {
+      groupAddresses: ['support@example.com'],
+      trustedRelayAliases: [],
+    });
+    assert.equal(unconfigured.isFalsePositive, false);
+    assert.equal(unconfigured.isUnconfiguredRelay, true);
+    assert.equal(unconfigured.reason, 'relayed_group_dmarc_fail_unconfigured');
+
+    const trashed = detectRelayedGroupDmarcFalsePositive({ ...parsed, labelIds: ['TRASH', 'SPAM'] }, {
+      groupAddresses: ['support@example.com'],
+      trustedRelayAliases: ['support@example.org'],
+    });
+    assert.equal(trashed.isFalsePositive, false);
+
+    const unauth = detectRelayedGroupDmarcFalsePositive({
+      ...parsed,
+      arcAuthenticationResults: ['i=2; mx.google.com; spf=fail; dkim=fail; dmarc=fail'],
+    }, {
+      groupAddresses: ['support@example.com'],
+      trustedRelayAliases: ['support@example.org'],
+    });
+    assert.equal(unauth.isFalsePositive, false);
+
+    const dsarEval = evaluatePolicies({
+      subject: parsed.subject,
+      messageText: parsed.textBody,
+    });
+    assert.ok(dsarEval.matchedPolicies.includes('pol_gdpr_dsar'));
+
+    // End-to-end ingestion: configured alias bypasses spam_quarantine into needs_review with blockAutoReply
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    const ctx = { db, defaultDb, now: () => Date.parse('2026-12-17T15:50:00Z') };
+    await db.write('org_settings/default', { primaryDomain: 'example.com', allowedDomains: ['example.com'], routingMailbox: 'agent@example.com' });
+    const inboxWithAlias = {
+      id: 'inb_support_example_com',
+      address: 'support@example.com',
+      watchedMailbox: 'agent@example.com',
+      sendAsFrom: 'support@example.com',
+      aliases: ['support@example.org'],
+      autoTriageEnabled: true,
+      enabled: true,
+    };
+    await db.write(`inboxes/${inboxWithAlias.id}`, inboxWithAlias);
+
+    const ingRes = await ingestParsedMessage(ctx, parsed, { inboxes: [inboxWithAlias], triggerAgent: true });
+    assert.equal(ingRes.ingested, true);
+    const saved = await db.read(`tickets/${ingRes.ticketId}`);
+    assert.equal(saved.status, 'needs_review');
+    assert.equal(saved.blockAutoReply, true);
+    assert.equal(saved.quarantineReason, null);
+    assert.equal(saved.deliveryFlags?.relayedGroupSpamBypass, true);
+    assert.equal(saved.deliveryFlags?.matchedAlias, 'support@example.org');
+    assert.ok(saved.matchedPolicies.includes('pol_gdpr_dsar'));
+
+    // Unconfigured alias lands in spam_quarantine with quarantineReason='relayed_group_dmarc_fail_unconfigured',
+    // and releasing it via updateTicketFields triggers triage wakeup.
+    const inboxNoAlias = { ...inboxWithAlias, id: 'inb_no_alias', aliases: [] };
+    await db.write(`inboxes/${inboxNoAlias.id}`, inboxNoAlias);
+    const rawNoAlias = { ...rawRelayed, id: 'msg-relayed-noalias', threadId: 'th-relayed-noalias' };
+    const ingNoAlias = await ingestParsedMessage(ctx, parseGmailMessage(rawNoAlias), { inboxes: [inboxNoAlias], triggerAgent: true });
+    const quarantined = await db.read(`tickets/${ingNoAlias.ticketId}`);
+    assert.equal(quarantined.status, 'spam_quarantine');
+    assert.equal(quarantined.quarantineReason, 'relayed_group_dmarc_fail_unconfigured');
+
+    await updateTicketFields(ctx, ingNoAlias.ticketId, { status: 'needs_review', reason: 'False positive' }, { email: 'staff@example.com', type: 'human', role: 'agent' });
+    const released = await db.read(`tickets/${ingNoAlias.ticketId}`);
+    assert.equal(released.status, 'needs_review');
+    assert.equal(released.quarantineReason, null);
+    const intakes = await defaultDb.listCollection('intake');
+    assert.ok(intakes.some((i) => i.id.includes(`release-${ingNoAlias.ticketId}`)));
   });
 });
