@@ -4,7 +4,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { recordAuditEvent, verifyEventsIntegrity, queryAuditEvents } from '../lib/server/audit.mjs';
 import { evaluatePolicies } from '../lib/server/policies.mjs';
-import { parseGmailMessage, resolveEffectiveSender, matchInboxForMessage, sanitizeEmailHtml, buildOutboundMime, detectRelayedGroupDmarcFalsePositive } from '../lib/server/dwd-gmail.mjs';
+import { parseGmailMessage, resolveEffectiveSender, matchInboxForMessage, sanitizeEmailHtml, buildOutboundMime, detectRelayedGroupDmarcFalsePositive, parseVoicemailRelay } from '../lib/server/dwd-gmail.mjs';
 import {
   ingestParsedMessage,
   sendReply,
@@ -931,5 +931,146 @@ describe('app noreply ingestion, body sender unwrap & internal requester classif
     assert.equal(released.quarantineReason, null);
     const intakes = await defaultDb.listCollection('intake');
     assert.ok(intakes.some((i) => i.id.includes(`release-${ingNoAlias.ticketId}`)));
+  });
+
+  test('skips empty missed-call hang-ups, extracts transcribed voicemails through DMARC Spam bypass, and summarizes callback fields without email draft instructions', async () => {
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    const ctx = { db, defaultDb, now: () => Date.parse('2026-12-17T18:30:00Z') };
+    await db.write('org_settings/default', { primaryDomain: 'example.com', allowedDomains: ['example.com'], routingMailbox: 'agent@example.com' });
+    const inbox = {
+      id: 'inb_support',
+      address: 'support@example.com',
+      watchedMailbox: 'agent@example.com',
+      sendAsFrom: 'support@example.com',
+      aliases: [],
+      autoTriageEnabled: true,
+      enabled: true,
+    };
+    await db.write(`inboxes/${inbox.id}`, inbox);
+
+    // 1. Empty missed call hang-up -> skipped both in INBOX and SPAM
+    const missedRaw = {
+      id: 'msg-missed-hangup',
+      threadId: 'th-missed-hangup',
+      labelIds: ['UNREAD', 'SENT', 'SPAM'],
+      snippet: 'You missed a call from (555) 123-4567',
+      internalDate: String(Date.parse('2026-12-17T18:00:00Z')),
+      payload: {
+        mimeType: 'text/plain',
+        headers: [
+          { name: 'From', value: '"\'Google Voice\' via support" <support@example.com>' },
+          { name: 'To', value: 'staff@example.com' },
+          { name: 'Subject', value: 'New missed call from (555) 123-4567.' },
+          { name: 'X-Original-Sender', value: 'voice-noreply@example.net' },
+          { name: 'List-Id', value: '<support.example.com>' },
+          { name: 'Mailing-list', value: 'list support@example.com' },
+        ],
+        body: {
+          data: Buffer.from(
+            'Hello Staff Member,\n\nYou missed a call from (555) 123-4567.\nTo avoid missing calls on the web, keep Google Voice open in your browser.\ncall back\nYOUR ACCOUNT HELP CENTER\nTo unsubscribe from this group, send an email to support+unsubscribe@example.com.',
+          ).toString('base64url'),
+        },
+      },
+    };
+    const missedParsed = parseGmailMessage(missedRaw);
+    const missedInfo = parseVoicemailRelay(missedParsed);
+    assert.equal(missedInfo.kind, 'missed_call');
+    assert.equal(missedInfo.hasTranscript, false);
+    assert.equal(missedInfo.isEmptyHangup, true);
+
+    const missedIngest = await ingestParsedMessage(ctx, missedParsed, { inboxes: [inbox], triggerAgent: true });
+    assert.equal(missedIngest.skipped, true);
+    assert.equal(missedIngest.reason, 'missed_call_no_transcript');
+
+    // 2. Transcribed voicemail relayed via staff -> support group -> Spam+Sent -> bypassed into needs_review with cleaned transcript
+    const voicemailRaw = {
+      id: 'msg-vm-transcript',
+      threadId: 'th-vm-transcript',
+      labelIds: ['UNREAD', 'CATEGORY_FORUMS', 'SENT', 'SPAM'],
+      snippet: 'Hi this is Alex calling about order 9981',
+      internalDate: String(Date.parse('2026-12-17T18:10:00Z')),
+      payload: {
+        mimeType: 'text/plain',
+        headers: [
+          { name: 'From', value: '"\'Google Voice\' via support" <support@example.com>' },
+          { name: 'To', value: 'staff@example.com' },
+          { name: 'Subject', value: 'New voicemail from (555) 234-5678' },
+          { name: 'X-Original-Sender', value: 'voice-noreply@example.net' },
+          { name: 'X-Forwarded-For', value: 'staff@example.com support@example.com' },
+          { name: 'List-Id', value: '<support.example.com>' },
+          { name: 'Mailing-list', value: 'list support@example.com' },
+          {
+            name: 'Authentication-Results',
+            value: 'mx.google.com; dkim=pass header.i=@example.com; arc=pass (i=4 spf=pass spfdomain=example.com dkim=pass dkdomain=example.net dmarc=pass); spf=pass smtp.mailfrom=support+bnc@example.com',
+          },
+          {
+            name: 'ARC-Authentication-Results',
+            value: 'i=1; mx.google.com; dkim=pass header.i=@example.net; spf=pass; dmarc=pass',
+          },
+        ],
+        body: {
+          data: Buffer.from(
+            'Hello Staff Member,\n\nVoicemail from (555) 234-5678\nThursday, Dec 17, 2026, 12:10 PM\n\nTranscript: Hi, this is Alex calling about kit order 9981. Please call me back before 4pm.\n\nPLAY MESSAGE <https://voice.google.com/calls?a=nc,%2B15552345678>\nYOUR ACCOUNT\nGoogle LLC',
+          ).toString('base64url'),
+        },
+      },
+    };
+    const vmParsed = parseGmailMessage(voicemailRaw);
+    const vmInfo = parseVoicemailRelay(vmParsed);
+    assert.equal(vmInfo.kind, 'voicemail');
+    assert.equal(vmInfo.callerPhone, '(555) 234-5678');
+    assert.equal(vmInfo.hasTranscript, true);
+    assert.equal(vmInfo.transcript, 'Hi, this is Alex calling about kit order 9981. Please call me back before 4pm.');
+    assert.match(vmInfo.callbackUrl, /^https:\/\/voice\.google\.com\/calls/);
+
+    const vmIngest = await ingestParsedMessage(ctx, vmParsed, { inboxes: [inbox], triggerAgent: true });
+    assert.equal(vmIngest.ingested, true);
+    const vmTicket = await db.read(`tickets/${vmIngest.ticketId}`);
+    assert.equal(vmTicket.status, 'needs_review');
+    assert.equal(vmTicket.blockAutoReply, true);
+    assert.equal(vmTicket.category, 'voicemail');
+    assert.equal(vmTicket.deliveryFlags?.voicemailSpamBypass, true);
+    assert.equal(vmTicket.extractedFields.callerPhone, '(555) 234-5678');
+    assert.equal(vmTicket.extractedFields.hasTranscript, true);
+    assert.equal(vmTicket.extractedFields.transcript, 'Hi, this is Alex calling about kit order 9981. Please call me back before 4pm.');
+    const intakes = await defaultDb.listCollection('intake');
+    const vmIntake = intakes.find((i) => i.id.includes('msg-vm-transcript'));
+    assert.ok(vmIntake);
+    assert.match(vmIntake.text, /voicemail\/telephony notification/i);
+    assert.match(vmIntake.text, /NEVER draft or send an email reply/i);
+
+    // 3. Untranscribed voicemail stays needs_review with hasTranscript: false; spoofed unauth SPAM voicemail stays quarantined
+    const untranscribedRaw = {
+      ...voicemailRaw,
+      id: 'msg-vm-untranscribed',
+      threadId: 'th-vm-untranscribed',
+      labelIds: ['UNREAD', 'INBOX'],
+      payload: {
+        ...voicemailRaw.payload,
+        body: {
+          data: Buffer.from('Voicemail from (555) 345-6789\nUnable to transcribe this voicemail.\nPLAY MESSAGE <https://voice.google.com/calls?a=vm1>').toString('base64url'),
+        },
+      },
+    };
+    const untransRes = await ingestParsedMessage(ctx, parseGmailMessage(untranscribedRaw), { inboxes: [inbox], triggerAgent: true });
+    const untransTkt = await db.read(`tickets/${untransRes.ticketId}`);
+    assert.equal(untransTkt.status, 'needs_review');
+    assert.equal(untransTkt.extractedFields.hasTranscript, false);
+    assert.equal(untransTkt.blockAutoReply, true);
+
+    const spoofedRaw = {
+      ...voicemailRaw,
+      id: 'msg-vm-spoofed',
+      threadId: 'th-vm-spoofed',
+      labelIds: ['SPAM'],
+      payload: {
+        ...voicemailRaw.payload,
+        headers: voicemailRaw.payload.headers.filter((h) => !/authentication-results/i.test(h.name)),
+      },
+    };
+    const spoofRes = await ingestParsedMessage(ctx, parseGmailMessage(spoofedRaw), { inboxes: [inbox], triggerAgent: true });
+    const spoofTkt = await db.read(`tickets/${spoofRes.ticketId}`);
+    assert.equal(spoofTkt.status, 'spam_quarantine');
   });
 });
