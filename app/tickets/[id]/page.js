@@ -4,7 +4,7 @@ import { useEffect, useState, useCallback, use } from 'react';
 import Link from 'next/link';
 import { NavShell } from '@/components/NavShell.jsx';
 import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
-import { formatAgoLong, friendlyAuditAction, statusMeta, visiblePolicyLabels } from '@/lib/ui-labels.js';
+import { formatAgoLong, friendlyAuditAction, hasActiveDraft, statusMeta, visiblePolicyLabels } from '@/lib/ui-labels.js';
 
 export default function TicketDetailPage({ params }) {
   const { id } = use(params);
@@ -376,7 +376,7 @@ export default function TicketDetailPage({ params }) {
                       onChange={(e) => patchTicket({ status: e.target.value })}
                     >
                       <option value="new">New</option>
-                      <option value="needs_review">Draft ready</option>
+                      <option value="needs_review">{hasActiveDraft(t) ? 'Draft ready' : 'Needs review'}</option>
                       <option value="open">Open</option>
                       <option value="waiting_on_customer">Waiting</option>
                       <option value="reopened">Reopened</option>

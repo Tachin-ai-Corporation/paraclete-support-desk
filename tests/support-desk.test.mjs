@@ -19,7 +19,7 @@ import {
 } from '../lib/server/tickets.mjs';
 import { listWorkspaceUsers, inviteOrAddUser, updateUser, removeUser } from '../lib/server/users.mjs';
 import { authenticateRequest } from '../lib/server/auth.mjs';
-import { statusMeta, visiblePolicyLabels } from '../lib/ui-labels.js';
+import { hasActiveDraft, statusMeta, visiblePolicyLabels } from '../lib/ui-labels.js';
 import { encodeValue } from '../lib/server/firestore.mjs';
 import {
   copilotThreadIdFor,
@@ -479,7 +479,14 @@ describe('workspace user invites, work queues, last-action tracking & aging sort
     assert.equal(closed.resolution, 'no_action_needed');
     assert.equal(closed.lastAction.label, 'Marked no action needed');
     assert.equal(statusMeta(closed).label, 'No action needed');
-    assert.equal(statusMeta({ status: 'needs_review' }).label, 'Draft ready');
+    assert.equal(hasActiveDraft({ status: 'needs_review' }), false);
+    assert.equal(hasActiveDraft({ status: 'needs_review', activeDraft: { body: '   ' } }), false);
+    assert.equal(hasActiveDraft({ status: 'needs_review', activeDraft: { body: 'Proposed reply' } }), true);
+    assert.equal(hasActiveDraft({ status: 'needs_review', hasDraft: true }), true);
+    assert.equal(statusMeta({ status: 'needs_review' }).label, 'Needs review');
+    assert.equal(statusMeta({ status: 'needs_review', activeDraft: { body: '   ' } }).label, 'Needs review');
+    assert.equal(statusMeta({ status: 'needs_review', activeDraft: { body: 'Proposed reply' } }).label, 'Draft ready');
+    assert.equal(statusMeta({ status: 'needs_review', hasDraft: true }).label, 'Draft ready');
     assert.deepEqual(visiblePolicyLabels(['pol_ai_hitl', 'pol_hipaa_phi', 'pol_soc2']), ['HIPAA', 'SOC 2']);
 
     const nonGroupMsg = { from: 'vendor@example.org', to: 'agent@example.com', cc: '', deliveredTo: 'agent@example.com' };
@@ -1072,5 +1079,75 @@ describe('app noreply ingestion, body sender unwrap & internal requester classif
     const spoofRes = await ingestParsedMessage(ctx, parseGmailMessage(spoofedRaw), { inboxes: [inbox], triggerAgent: true });
     const spoofTkt = await db.read(`tickets/${spoofRes.ticketId}`);
     assert.equal(spoofTkt.status, 'spam_quarantine');
+  });
+
+  test('wakeAgentOnNewTicket: false suppresses automatic inbound wakeups while explicit human actions still wake the agent', async () => {
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    let tick = Date.parse('2026-12-18T14:00:00Z');
+    const ctx = { db, defaultDb, now: () => (tick += 1000) };
+    await db.write('org_settings/default', {
+      primaryDomain: 'example.com',
+      allowedDomains: ['example.com'],
+      routingMailbox: 'agent@example.com',
+      agentName: 'Ava',
+      wakeAgentOnNewTicket: false,
+    });
+    const inbox = {
+      id: 'inb_support',
+      address: 'support@example.com',
+      watchedMailbox: 'agent@example.com',
+      sendAsFrom: 'support@example.com',
+      aliases: [],
+      autoTriageEnabled: true,
+      enabled: true,
+    };
+    await db.write(`inboxes/${inbox.id}`, inbox);
+    const staffActor = { email: 'staff@example.com', displayName: 'Staff', type: 'human', role: 'agent' };
+
+    // 1. Automatic inbound ingestion must NOT enqueue an intake doc when wakeAgentOnNewTicket is false
+    const autoIng = await ingestParsedMessage(ctx, {
+      id: 'msg-auto-nowake',
+      threadId: 'th-auto-nowake',
+      labelIds: ['INBOX', 'UNREAD'],
+      from: 'Customer <customer@example.net>',
+      to: 'support@example.com',
+      subject: 'Question with wake disabled',
+      textBody: 'Hello, need assistance.',
+      internalDate: tick,
+    }, { inboxes: [inbox], triggerAgent: true });
+    assert.equal(autoIng.ingested, true);
+    assert.equal((await defaultDb.listCollection('intake')).length, 0);
+
+    // 2. Quarantined ticket released by a human DOES enqueue a wakeup
+    const spamIng = await ingestParsedMessage(ctx, {
+      id: 'msg-spam-release',
+      threadId: 'th-spam-release',
+      labelIds: ['SPAM'],
+      from: 'Customer Two <customer2@example.net>',
+      to: 'support@example.com',
+      subject: 'False positive spam',
+      textBody: 'Legitimate support question.',
+      internalDate: tick + 5000,
+    }, { inboxes: [inbox], triggerAgent: true });
+    assert.equal((await db.read(`tickets/${spamIng.ticketId}`)).status, 'spam_quarantine');
+    assert.equal((await defaultDb.listCollection('intake')).length, 0);
+
+    await updateTicketFields(ctx, spamIng.ticketId, { status: 'needs_review', reason: 'False positive' }, staffActor);
+    let intakes = await defaultDb.listCollection('intake');
+    assert.equal(intakes.length, 1);
+    assert.ok(intakes[0].id.includes(`release-${spamIng.ticketId}`));
+
+    // 3. Explicit assignment to the AI agent routingMailbox DOES enqueue a wakeup
+    await updateTicketFields(ctx, autoIng.ticketId, { assigneeEmail: 'agent@example.com' }, staffActor);
+    intakes = await defaultDb.listCollection('intake');
+    assert.equal(intakes.length, 2);
+    assert.ok(intakes.some((i) => i.id.includes(`assign-${autoIng.ticketId}`)));
+
+    // 4. Explicit human @agent internal note DOES enqueue a wakeup
+    await addInternalNote(ctx, autoIng.ticketId, { body: '@ava please review this ticket.' }, staffActor);
+    intakes = await defaultDb.listCollection('intake');
+    assert.equal(intakes.length, 3);
+    assert.ok(intakes.some((i) => i.source_meta?.ticket_id === autoIng.ticketId && i.id.includes('note-')));
   });
 });

@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { NavShell } from '@/components/NavShell.jsx';
 import { useReportCopilotContext } from '@/components/CopilotContext.jsx';
-import { formatAgoLong, hueFor, statusMeta, visiblePolicyLabels } from '@/lib/ui-labels.js';
+import { formatAgoLong, hasActiveDraft, hueFor, statusMeta, visiblePolicyLabels } from '@/lib/ui-labels.js';
 
 const VIEWS = [
   { key: 'open', label: 'Open', status: 'new,needs_review,open,reopened,escalated', countKey: 'attention', isCount: 'status' },
@@ -275,7 +275,7 @@ export default function QueuePage() {
                           <span>·</span>
                           <span className="mono">{t.ticketNumber}</span>
                           <span className={`pill ${st.pillClass}`}>{st.label}</span>
-                          {t.activeDraft && t.status !== 'needs_review' && (
+                          {hasActiveDraft(t) && t.status !== 'needs_review' && (
                             <span className="pill pill-busy">Draft ready</span>
                           )}
                           {polLabels.map((lbl) => (
