@@ -3,7 +3,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { recordAuditEvent, verifyEventsIntegrity, queryAuditEvents } from '../lib/server/audit.mjs';
-import { evaluatePolicies } from '../lib/server/policies.mjs';
+import { evaluatePolicies, keywordMatches } from '../lib/server/policies.mjs';
 import { parseGmailMessage, resolveEffectiveSender, matchInboxForMessage, sanitizeEmailHtml, buildOutboundMime, detectRelayedGroupDmarcFalsePositive, parseVoicemailRelay } from '../lib/server/dwd-gmail.mjs';
 import {
   ingestParsedMessage,
@@ -1149,5 +1149,157 @@ describe('app noreply ingestion, body sender unwrap & internal requester classif
     intakes = await defaultDb.listCollection('intake');
     assert.equal(intakes.length, 3);
     assert.ok(intakes.some((i) => i.source_meta?.ticket_id === autoIng.ticketId && i.id.includes('note-')));
+  });
+
+  test('word-boundary policy matching avoids substrings, recordTriage clears stale policy tags, trusted-thread SPAM reopens, and resolve clears activeDraft', async () => {
+    // 1. Word-boundary keyword matching
+    assert.equal(keywordMatches('Offices open Monday', 'nda'), false);
+    assert.equal(keywordMatches('This policy is mandatory for vendors', 'nda'), false);
+    assert.equal(keywordMatches('Please sign the mutual NDA before review', 'nda'), true);
+    assert.equal(keywordMatches('We need your SOC 2 Type II report', 'soc 2'), true);
+    assert.equal(keywordMatches('Shipping label and graphic design update', 'phi'), false);
+    assert.equal(keywordMatches('Adobe license renewal this morning', 'dob'), false);
+    assert.equal(keywordMatches('Adobe license renewal this morning', 'mrn'), false);
+    assert.equal(keywordMatches('Contains PHI and patient DOB', 'phi'), true);
+    assert.equal(keywordMatches('Contains PHI and patient DOB', 'dob'), true);
+
+    const fpEval = evaluatePolicies({
+      subject: 'Holiday Notification - Christmas Day',
+      messageText: 'All requests will be processed Monday morning. Mandatory shipping cutoff with graphic adobe PDF.',
+    });
+    assert.equal(fpEval.matchedPolicies.includes('pol_soc2'), false);
+    assert.equal(fpEval.matchedPolicies.includes('pol_hipaa_phi'), false);
+
+    // 2. recordTriage recomputes policy-owned tags while preserving custom tags and inbound triggers
+    const db = makeFakeDb();
+    const defaultDb = makeFakeDb();
+    let tick = Date.parse('2026-12-21T15:00:00Z');
+    const ctx = { db, defaultDb, now: () => (tick += 1000) };
+    await db.write('org_settings/default', {
+      primaryDomain: 'example.com',
+      allowedDomains: ['example.com'],
+      routingMailbox: 'agent@example.com',
+      agentName: 'Ava',
+      wakeAgentOnNewTicket: false,
+    });
+    const inbox = {
+      id: 'inb_support',
+      address: 'support@example.com',
+      watchedMailbox: 'agent@example.com',
+      sendAsFrom: 'support@example.com',
+      aliases: [],
+      autoTriageEnabled: true,
+      enabled: true,
+    };
+    await db.write(`inboxes/${inbox.id}`, inbox);
+    const agentActor = { email: 'agent@example.com', displayName: 'Ava', type: 'agent', role: 'agent' };
+    const staffActor = { email: 'staff@example.com', displayName: 'Staff', type: 'human', role: 'agent' };
+
+    const noticeIng = await ingestParsedMessage(ctx, {
+      id: 'msg-holiday-notice',
+      threadId: 'th-holiday-notice',
+      labelIds: ['INBOX', 'UNREAD'],
+      from: 'Vendor <alerts@example.org>',
+      to: 'support@example.com',
+      subject: 'Holiday Notification',
+      textBody: 'Requests resume Monday. Mandatory office closure.',
+      internalDate: tick,
+    }, { inboxes: [inbox], triggerAgent: false });
+
+    // Seed stale false-positive policy tags + a custom manual tag to confirm selective cleanup
+    await db.patchFields(`tickets/${noticeIng.ticketId}`, {
+      matchedPolicies: ['pol_ai_hitl', 'pol_soc2'],
+      complianceTags: ['ai_governance:hitl_checked', 'soc2:cc6.1', 'soc2:cc7.2', 'vendor:operational_notice'],
+    });
+
+    await recordTriage(ctx, noticeIng.ticketId, {
+      priority: 'low',
+      category: 'vendor_operational_notice',
+      summary: 'One-way holiday office closure notice.',
+      confidence: 0.96,
+      suggestAutoReply: false,
+    }, agentActor);
+    const triagedNotice = await db.read(`tickets/${noticeIng.ticketId}`);
+    assert.deepEqual(triagedNotice.matchedPolicies, ['pol_ai_hitl']);
+    assert.equal(triagedNotice.complianceTags.includes('soc2:cc6.1'), false);
+    assert.equal(triagedNotice.complianceTags.includes('soc2:cc7.2'), false);
+    assert.equal(triagedNotice.complianceTags.includes('vendor:operational_notice'), true);
+
+    // Genuine inbound body trigger (even if not in summary) is still detected on recordTriage
+    const dsarIng = await ingestParsedMessage(ctx, {
+      id: 'msg-dsar-body',
+      threadId: 'th-dsar-body',
+      labelIds: ['INBOX', 'UNREAD'],
+      from: 'Requester <requester@example.net>',
+      to: 'support@example.com',
+      subject: 'Account inquiry',
+      textBody: 'Please treat this as a formal GDPR subject access request.',
+      internalDate: tick + 2000,
+    }, { inboxes: [inbox], triggerAgent: false });
+    await recordTriage(ctx, dsarIng.ticketId, {
+      priority: 'high',
+      category: 'general',
+      summary: 'Customer asking about account.',
+      confidence: 0.9,
+      suggestAutoReply: false,
+    }, agentActor);
+    const triagedDsar = await db.read(`tickets/${dsarIng.ticketId}`);
+    assert.ok(triagedDsar.matchedPolicies.includes('pol_gdpr_dsar'));
+    assert.ok(triagedDsar.complianceTags.includes('gdpr:dsar'));
+
+    // 3. Trusted-thread SPAM reply reopens a resolved ticket with blockAutoReply=true;
+    //    TRASH or an unrelated sender remains quarantined.
+    await saveDraft(ctx, dsarIng.ticketId, { body: 'We received your request.' }, agentActor);
+    await updateTicketFields(ctx, dsarIng.ticketId, { status: 'resolved', resolution: 'no_action_needed' }, staffActor);
+    const resolvedDsar = await db.read(`tickets/${dsarIng.ticketId}`);
+    assert.equal(resolvedDsar.status, 'resolved');
+    assert.equal(resolvedDsar.activeDraft, null);
+
+    // Unrelated sender in SPAM on same thread stays quarantined
+    const strangerSpam = await ingestParsedMessage(ctx, {
+      id: 'msg-dsar-stranger-spam',
+      threadId: 'th-dsar-body',
+      labelIds: ['SPAM'],
+      from: 'Stranger <stranger@example.org>',
+      to: 'support@example.com',
+      subject: 'Re: Account inquiry',
+      textBody: 'Unrelated spam reply.',
+      internalDate: tick + 10_000,
+    }, { inboxes: [inbox], triggerAgent: false });
+    assert.equal(strangerSpam.reopened, false);
+    assert.equal((await db.read(`tickets/${dsarIng.ticketId}`)).status, 'resolved');
+
+    // Original requester reply in TRASH stays quarantined
+    const trashReply = await ingestParsedMessage(ctx, {
+      id: 'msg-dsar-trash-reply',
+      threadId: 'th-dsar-body',
+      labelIds: ['TRASH'],
+      from: 'Requester <requester@example.net>',
+      to: 'support@example.com',
+      subject: 'Re: Account inquiry',
+      textBody: 'Reply placed in trash.',
+      internalDate: tick + 20_000,
+    }, { inboxes: [inbox], triggerAgent: false });
+    assert.equal(trashReply.reopened, false);
+    assert.equal((await db.read(`tickets/${dsarIng.ticketId}`)).status, 'resolved');
+
+    // Original requester reply in SPAM DOES reopen with blockAutoReply=true and audit meta flag
+    const trustedSpamReply = await ingestParsedMessage(ctx, {
+      id: 'msg-dsar-trusted-spam',
+      threadId: 'th-dsar-body',
+      labelIds: ['SPAM'],
+      from: 'Requester <requester@example.net>',
+      to: 'support@example.com',
+      subject: 'Re: Account inquiry',
+      textBody: 'Following up on my request.',
+      internalDate: tick + 30_000,
+    }, { inboxes: [inbox], triggerAgent: false });
+    assert.equal(trustedSpamReply.reopened, true);
+    const reopenedDsar = await db.read(`tickets/${dsarIng.ticketId}`);
+    assert.equal(reopenedDsar.status, 'reopened');
+    assert.equal(reopenedDsar.blockAutoReply, true);
+    const events = await queryAuditEvents(ctx, { ticketId: dsarIng.ticketId, actionPrefix: 'mail.inbound_received', detail: 'full' });
+    const bypassEvent = events.events.find((e) => e.gmailMessageId === 'msg-dsar-trusted-spam');
+    assert.equal(bypassEvent?.meta?.trustedThreadSpamBypass, true);
   });
 });
